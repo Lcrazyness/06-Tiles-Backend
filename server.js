@@ -1063,7 +1063,7 @@ app.post("/api/stats/game", authenticate, async (req, res) => {
                                 if (wc.rows.length) await pool.query("UPDATE users SET bonus_stars = bonus_stars + $2 WHERE id = $1", [me, appSettings.weeklyBonusStars]);
                             }
                         } catch (e) { console.error("weekly claim", e.message); }
-                        if (firstClear && xmasOn()) { try { await pool.query("UPDATE users SET coins = coins + $2 WHERE id = $1", [me, row.featured ? 15 : 5]); } catch (e) { console.error("coins", e.message); } }
+                        if (firstClear && (xmasOn() || await checkAdmin(me))) { try { await pool.query("UPDATE users SET coins = coins + $2 WHERE id = $1", [me, row.featured ? 15 : 5]); } catch (e) { console.error("coins", e.message); } }
                         if (eventOn()) {   // Thanksgiving badges
                             try {
                                 if ((((row.meta || {}).tags) || []).includes(EVENT.tag)) {
@@ -1139,9 +1139,10 @@ async function xmasState(userId) {
     const owned = new Set(u.xmas_items || []), claimed = (u.advent_days || []).map(Number);
     const items = XMAS_ITEMS.map(it => ({ key: xmasKey(it), kind: it.kind, id: it.id, name: it.name, price: it.price, adventDay: it.adventDay, owned: owned.has(xmasKey(it)) }));
     const have = items.filter(i => i.owned).length;
-    return { success: true, on: xmasOn(), coins: u.coins || 0, items, have, total: XMAS_ITEMS.length, need: XMAS_NEED,
+    const adm = await checkAdmin(userId);
+    return { success: true, on: xmasOn() || adm, coins: u.coins || 0, items, have, total: XMAS_ITEMS.length, need: XMAS_NEED,
         reward: Object.assign({ key: xmasKey(XMAS_REWARD), owned: owned.has(xmasKey(XMAS_REWARD)) }, XMAS_REWARD),
-        advent: { today: adventToday(), claimed, days: ADVENT } };
+        advent: { today: Math.max(adventToday(), (!xmasOn() && adm) ? 1 : 0), claimed, days: ADVENT } };
 }
 app.get("/api/xmas/state", authenticate, async (req, res) => {
     try { await xmasCheckComplete(req.auth.userId); res.json(await xmasState(req.auth.userId)); }
@@ -1149,8 +1150,9 @@ app.get("/api/xmas/state", authenticate, async (req, res) => {
 });
 app.post("/api/xmas/advent/claim", authenticate, rateLimit("advent", 60, 60 * 60 * 1000), async (req, res) => {
     try {
-        const day = Number(req.body.day), today = adventToday();
-        if (!xmasOn() && !process.env.ADVENT_DAY) return res.status(400).json({ success: false, message: "The advent calendar is not open." });
+        const day = Number(req.body.day), today = Math.max(adventToday(), (!xmasOn() && await checkAdmin(req.auth.userId)) ? 1 : 0);
+        const early = !xmasOn() && await checkAdmin(req.auth.userId);   // admins get the update early
+        if (!xmasOn() && !early && !process.env.ADVENT_DAY) return res.status(400).json({ success: false, message: "The advent calendar is not open." });
         if (!Number.isInteger(day) || day < 1 || day > 30) return res.status(400).json({ success: false, message: "Pick a day from 1 to 30." });
         if (today < 1) return res.status(400).json({ success: false, message: "The calendar opens on December 1st." });
         if (today > 30) return res.status(400).json({ success: false, message: "The advent calendar has ended." });
@@ -1169,7 +1171,7 @@ app.post("/api/xmas/advent/claim", authenticate, rateLimit("advent", 60, 60 * 60
 });
 app.post("/api/xmas/shop/buy", authenticate, rateLimit("shop", 60, 60 * 60 * 1000), async (req, res) => {
     try {
-        if (!xmasOn()) return res.status(400).json({ success: false, message: "The Christmas shop is closed." });
+        if (!xmasOn() && !(await checkAdmin(req.auth.userId))) return res.status(400).json({ success: false, message: "The Christmas shop is closed." });
         const it = XMAS_ITEMS.find(x => xmasKey(x) === String(req.body.item));
         if (!it || !it.price) return res.status(400).json({ success: false, message: "That item is not for sale." });
         const r = await pool.query("UPDATE users SET coins = coins - $2, xmas_items = array_append(xmas_items, $3) WHERE id = $1 AND coins >= $2 AND NOT ($3 = ANY(xmas_items)) RETURNING coins", [req.auth.userId, it.price, xmasKey(it)]);
