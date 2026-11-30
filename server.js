@@ -94,6 +94,19 @@ pool.on("error", e => console.warn("pg pool error (ignored):", e && e.message));
 process.on("unhandledRejection", e => console.error("unhandledRejection (ignored):", e && (e.stack || e.message || e)));
 process.on("uncaughtException", e => console.error("uncaughtException (ignored):", e && (e.stack || e.message || e)));
 
+// ---- memory protection (Render free = 512 MB): only a few heavy downloads (full levels, audio, decor, backups) may run at once; the rest wait their turn ----
+try { require("v8").setFlagsFromString("--max-old-space-size=360"); } catch (e) {}
+const HEAVY_RE = /^\/api\/(levels\/[^/]+(\/(audio|decor|video))?$|offline\/|cloud|admin\/backup|songs|videos)/;
+let heavyActive = 0; const heavyWait = [];
+function heavyNext() { while (heavyActive < 3 && heavyWait.length) { const w = heavyWait.shift(); heavyActive++; w(); } }
+app.use((req, res, next) => {
+    if (req.method !== "GET" || !HEAVY_RE.test(req.path) || req.query.lite) return next();
+    if (heavyWait.length > 40) { res.set("Retry-After", "3"); return res.status(503).json({ success: false, message: "The server is busy - try again in a moment." }); }
+    let done = false; const release = () => { if (done) return; done = true; heavyActive--; heavyNext(); };
+    res.on("finish", release); res.on("close", release);
+    heavyWait.push(() => next()); heavyNext();
+});
+setInterval(() => { const m = process.memoryUsage(); if (m.heapUsed > 200e6) console.warn("MEM heap " + Math.round(m.heapUsed / 1e6) + "MB rss " + Math.round(m.rss / 1e6) + "MB heavy " + heavyActive + "/" + heavyWait.length); }, 15000).unref();
 app.use(cors({ origin: true, credentials: true }));
 app.use((req, res, next) => req.path === "/api/admin/backup/import" ? next() : express.json({ limit: "16mb" })(req, res, next));   // the restore route has its own, bigger limit
 
