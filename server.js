@@ -86,8 +86,13 @@ if (!JWT_SECRET) { console.error("JWT_SECRET is not configured."); process.exit(
 
 const pool = new Pool({
     connectionString: DATABASE_URL,
-    ssl: process.env.NODE_ENV === "production" ? { rejectUnauthorized: false } : false
+    ssl: process.env.NODE_ENV === "production" ? { rejectUnauthorized: false } : false,
+    max: Number(process.env.PG_POOL_MAX) || 8, idleTimeoutMillis: 30000, connectionTimeoutMillis: 15000, keepAlive: true
 });
+// A dropped idle DB connection or a stray rejected promise must never kill the process (that is what shows up as a 502 on Render).
+pool.on("error", e => console.warn("pg pool error (ignored):", e && e.message));
+process.on("unhandledRejection", e => console.error("unhandledRejection (ignored):", e && (e.stack || e.message || e)));
+process.on("uncaughtException", e => console.error("uncaughtException (ignored):", e && (e.stack || e.message || e)));
 
 app.use(cors({ origin: true, credentials: true }));
 app.use((req, res, next) => req.path === "/api/admin/backup/import" ? next() : express.json({ limit: "16mb" })(req, res, next));   // the restore route has its own, bigger limit
@@ -316,6 +321,9 @@ async function initializeDatabase() {
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS rank_rp INTEGER NOT NULL DEFAULT 0");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS event_badges TEXT[] NOT NULL DEFAULT '{}'");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS event_days TEXT[] NOT NULL DEFAULT '{}'");
+    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS coins INTEGER NOT NULL DEFAULT 0");
+    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS xmas_items TEXT[] NOT NULL DEFAULT '{}'");
+    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS advent_days TEXT[] NOT NULL DEFAULT '{}'");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS ranked_wins INTEGER NOT NULL DEFAULT 0");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS ranked_losses INTEGER NOT NULL DEFAULT 0");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS cosmetics JSONB NOT NULL DEFAULT '{}'::jsonb");
@@ -411,8 +419,8 @@ async function initializeDatabase() {
     await pool.query("CREATE TABLE IF NOT EXISTS vod_blobs (vod_id BIGINT PRIMARY KEY REFERENCES vods(id) ON DELETE CASCADE, data BYTEA NOT NULL)");
     await pool.query("CREATE TABLE IF NOT EXISTS vod_likes (vod_id BIGINT NOT NULL REFERENCES vods(id) ON DELETE CASCADE, user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, PRIMARY KEY (vod_id, user_id))");
     await pool.query("CREATE TABLE IF NOT EXISTS vod_views (vod_id BIGINT NOT NULL REFERENCES vods(id) ON DELETE CASCADE, viewer_key TEXT NOT NULL, PRIMARY KEY (vod_id, viewer_key))");
-    await loadAppSettings();
     await pool.query("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT)");
+    await loadAppSettings();
     await pool.query("INSERT INTO app_meta (key, value) VALUES ('list_max', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", [String(appSettings.listMaxPoints)]);
     await pool.query("ALTER TABLE levels ADD COLUMN IF NOT EXISTS list_position INTEGER");
     await pool.query("CREATE INDEX IF NOT EXISTS levels_list_idx ON levels (list_position) WHERE list_position IS NOT NULL");
@@ -453,7 +461,7 @@ const DIFF_RANK_SQL = "CASE l.difficulty WHEN 'Easy' THEN 1 WHEN 'Normal' THEN 2
 // creator points = how many of YOUR levels are rated.
 const USER_FULL = `u.id, u.username, u.email, u.profile_icon, u.created_at, u.games_played, u.games_completed,
     u.total_score, u.best_score, u.total_notes_hit, u.battle_wins, u.battle_losses, u.rank_rp, u.ranked_wins, u.ranked_losses,
-    u.banned_until, u.ban_reason, u.pending_warning, u.is_admin, u.muted_until, u.event_badges, u.event_days,
+    u.banned_until, u.ban_reason, u.pending_warning, u.is_admin, u.muted_until, u.event_badges, u.event_days, u.coins, u.xmas_items, u.advent_days,
     (COALESCE((SELECT SUM(l.rated_stars) FROM level_completions c JOIN levels l ON l.id = c.level_id WHERE c.user_id = u.id AND l.featured), 0) + u.bonus_stars)::int AS stars, u.elo, u.cosmetics, u.flags,
     ((SELECT COUNT(*) FROM levels l WHERE l.author_id = u.id AND l.featured) + u.bonus_creator)::int AS creator_points,
     (COALESCE((SELECT SUM(${LIST_POINTS_SQL}) FROM level_completions c JOIN levels l ON l.id = c.level_id WHERE c.user_id = u.id AND l.list_position IS NOT NULL), 0) + u.bonus_extreme)::int AS extreme_points,
@@ -481,10 +489,20 @@ const titleOfLevel = lv => XP_TITLES.filter(t => lv >= t[0]).pop()[1];
 //  - ranked wins give DOUBLE RP Friday-Sunday
 // Badges are kept forever (users.event_badges); the event only controls when they can be earned.
 // ---------------------------------------------------------------------------
-const EVENT = { id: "thanksgiving2026", tag: "thanksgiving", start: Date.UTC(2026, 10, 20, 8), end: Date.UTC(2026, 11, 5, 8), doubleStart: Date.UTC(2026, 10, 27, 8), doubleEnd: Date.UTC(2026, 10, 30, 8) };
+const EVENT = { id: "thanksgiving2026", tag: "thanksgiving", start: Date.UTC(2026, 10, 20, 8), end: Date.UTC(2026, 10, 30, 22, 30), doubleStart: Date.UTC(2026, 10, 27, 8), doubleEnd: Date.UTC(2026, 10, 30, 8) };
 const eventOn = () => !process.env.EVENT_OFF && Date.now() >= EVENT.start && Date.now() < EVENT.end;
 const doubleRpOn = () => eventOn() && Date.now() >= EVENT.doubleStart && Date.now() < EVENT.doubleEnd;
-const eventInfo = () => ({ id: EVENT.id, active: eventOn(), endsAt: EVENT.end, doubleRp: doubleRpOn(), doubleEndsAt: EVENT.doubleEnd, tag: EVENT.tag });
+// ---- CHRISTMAS 2026: goes live Mon Nov 30 2:30pm Pacific (22:30 UTC), advent calendar Dec 1-30 (Pacific days) ----
+const XMAS = { start: Date.UTC(2026, 10, 30, 22, 30), end: Date.UTC(2027, 0, 6, 8), adventFirst: 1, adventLast: 30 };
+const xmasOn = () => !process.env.XMAS_OFF && (!!process.env.XMAS_FORCE || Date.now() >= XMAS.start && Date.now() < XMAS.end);
+function adventToday() {   // 0 = not started, 1-30 = day, 31 = over
+    if (process.env.ADVENT_DAY) return Number(process.env.ADVENT_DAY);
+    const d = new Date(Date.now() - 8 * 3600 * 1000);
+    if (d.getUTCFullYear() < 2026 || (d.getUTCFullYear() === 2026 && d.getUTCMonth() < 11)) return 0;
+    if (d.getUTCFullYear() > 2026 || d.getUTCDate() > XMAS.adventLast) return 31;
+    return d.getUTCDate();
+}
+const eventInfo = () => ({ id: EVENT.id, active: eventOn(), endsAt: EVENT.end, doubleRp: doubleRpOn(), doubleEndsAt: EVENT.doubleEnd, tag: EVENT.tag, xmas: { active: xmasOn(), start: XMAS.start, endsAt: XMAS.end, adventDay: adventToday() } });
 const eventDayKey = () => new Date(Date.now() - 8 * 3600 * 1000).toISOString().slice(0, 10);
 async function awardBadge(userId, id) {   // true only the first time
     try { const r = await pool.query("UPDATE users SET event_badges = array_append(event_badges, $2) WHERE id = $1 AND NOT ($2 = ANY(event_badges)) RETURNING id", [userId, id]); return r.rows.length > 0; }
@@ -492,14 +510,18 @@ async function awardBadge(userId, id) {   // true only the first time
 }
 async function syncEventBadges(userId) {   // re-checks the feast badges from the levels the player already beat (safe to run any time)
     try {
-        const q = await pool.query(`SELECT COUNT(*)::int AS total, COUNT(c.level_id)::int AS done FROM levels l LEFT JOIN level_completions c ON c.level_id = l.id AND c.user_id = $1 WHERE l.meta->'tags' @> to_jsonb($2::text)`, [userId, EVENT.tag]);
+        const q = await pool.query(`SELECT COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM level_completions c WHERE c.level_id = l.id AND c.user_id = $1)
+                    OR EXISTS (SELECT 1 FROM level_records r WHERE r.level_id = l.id AND r.user_id = $1 AND r.completed)
+                    OR EXISTS (SELECT 1 FROM level_player_stats p WHERE p.level_id = l.id AND p.user_id = $1 AND p.completed))::int AS done
+            FROM levels l WHERE l.meta->'tags' @> to_jsonb($2::text)`, [userId, EVENT.tag]);
         if (q.rows[0].done >= 1) await awardBadge(userId, "tg_feast");
         if (q.rows[0].total >= 3 && q.rows[0].done >= q.rows[0].total) await awardBadge(userId, "tg_banquet");
     } catch (e) { console.error("sync badges", e.message); }
 }
 async function touchEventDay(userId) {   // a visit on a new event day counts toward the 3-day Thankful badge
+    await syncEventBadges(userId);   // always: badges already earned must show even after the event window closes
     if (!eventOn()) return;
-    await syncEventBadges(userId);
     try {
         const r = await pool.query("UPDATE users SET event_days = array_append(event_days, $2) WHERE id = $1 AND NOT ($2 = ANY(event_days)) RETURNING cardinality(event_days) AS n", [userId, eventDayKey()]);
         if (r.rows.length && r.rows[0].n >= 3) await awardBadge(userId, "tg_thankful");
@@ -521,7 +543,26 @@ const COSMETICS = {
     // side buddy: a little companion shown next to your profile picture. "none" is always allowed; new buddies just get added here.
     buddy: { none: () => true, turkey: u => (u.event_badges || []).includes("tg_banquet") }
 };
-const buddyOf = (cosmetics, turkeyUnlocked) => { const w = (cosmetics || {}).buddy; return turkeyUnlocked && (w === undefined || w === "turkey") ? "turkey" : "none"; };   // for rows that only know the stored choice
+// ---- Christmas catalog: every item is unique to this update. src = shop (coins) | advent day N | reward (finish 85%) ----
+const XMAS_ITEMS = [
+    ["theme", "frost", "Frostbite Menu", 150], ["theme", "candy", "Candy Cane Menu", 200], ["theme", "cabin", "Cozy Cabin Menu", "advent", 8], ["theme", "aurora", "Aurora Menu", "advent", 22],
+    ["tile", "candycane", "Candy Cane Tiles", 120], ["tile", "snowflake", "Snowflake Tiles", 180], ["tile", "ornament", "Ornament Tiles", "advent", 5], ["tile", "holly", "Holly Berry Tiles", "advent", 17],
+    ["fx", "flurry", "Flurry Hits", 100], ["fx", "mistletoe", "Mistletoe Hits", "advent", 11], ["fx", "stardust", "Stardust Hits", 160],
+    ["frame", "garland", "Twinkle Garland", "advent", 3], ["frame", "frostbite", "Frostbite Ring", 200], ["frame", "inferno", "Inferno Flames", 300], ["frame", "northern", "Northern Lights", 350], ["frame", "starlit", "Starlit Halo", "advent", 19],
+    ["buddy", "snowman", "Snowman ⛄", "advent", 7], ["buddy", "tree", "Little Tree 🎄", 220], ["buddy", "reindeer", "Reindeer 🦌", "advent", 14], ["buddy", "elf", "Elf 🧝", 140], ["buddy", "gingerbread", "Gingerbread 🍪", "advent", 26],
+    ["death", "snowpoof", "Snow Poof", 100], ["death", "shatter", "Ice Shatter", 150], ["death", "ashes", "Ember Ashes", "advent", 10], ["death", "baubles", "Bauble Pop", "advent", 20],
+    ["win", "fireworks", "Midnight Fireworks", 200], ["win", "giftburst", "Gift Burst", 120], ["win", "snowstorm", "Snowstorm", "advent", 13], ["win", "lightshow", "Light Show", "advent", 28]
+].map(a => ({ kind: a[0], id: a[1], name: a[2], price: typeof a[3] === "number" ? a[3] : 0, adventDay: a[3] === "advent" ? a[4] : 0 }));
+const XMAS_REWARD = { kind: "frame", id: "yuletide", name: "Yuletide Crown (animated)" };
+const XMAS_NEED = Math.ceil(XMAS_ITEMS.length * 0.85);
+const xmasKey = it => it.kind + ":" + it.id;
+const ownsXmas = (u, kind, id) => (u.xmas_items || []).includes(kind + ":" + id);
+const ADVENT = Array.from({ length: 30 }, (_, i) => { const day = i + 1; const it = XMAS_ITEMS.find(x => x.adventDay === day);
+    return { day, coins: day === 30 ? 200 : day % 10 === 0 ? 100 : day % 5 === 0 ? 60 : 40, item: it ? xmasKey(it) : null }; });
+for (const it of XMAS_ITEMS) { (COSMETICS[it.kind] = COSMETICS[it.kind] || { default: () => true })[it.id] = u => ownsXmas(u, it.kind, it.id); }
+COSMETICS.frame.yuletide = u => ownsXmas(u, "frame", "yuletide");
+COSMETICS.theme = Object.assign({ default: () => true }, COSMETICS.theme); COSMETICS.death = Object.assign({ default: () => true }, COSMETICS.death); COSMETICS.win = Object.assign({ default: () => true }, COSMETICS.win);
+const buddyOf = (cosmetics, turkeyUnlocked) => { const w = (cosmetics || {}).buddy; if (w && w !== "none") return w; return turkeyUnlocked && w === undefined ? "turkey" : "none"; };   // for rows that only know the stored choice
 function cosmeticState(u) {
     const unlocked = {}, equipped = {};
     for (const kind of Object.keys(COSMETICS)) {
@@ -555,6 +596,7 @@ function publicUser(user, includeEmail = true) {
         elo: user.elo || 1000,
         rankedRp: user.rank_rp || 0, rank: rankInfo(user.rank_rp), rankedWins: user.ranked_wins || 0, rankedLosses: user.ranked_losses || 0,
         cosmetics: cos.equipped,
+        coins: user.coins || 0,
         buddy: cos.equipped.buddy,
         achievements: ACHIEVEMENTS.filter(([, f]) => f(u)).map(([id]) => id).concat(user.event_badges || []),
         statistics: {
@@ -957,7 +999,7 @@ app.post("/api/stats/game", authenticate, async (req, res) => {
         const levelId = String(req.body.levelId || "");
         let counted = false, dailyBonus = 0; const newBadges = [];
         if (isUuid(levelId)) {
-            const lvl = await pool.query(`SELECT author_id, name, meta, jsonb_array_length(level_data) AS notes,
+            const lvl = await pool.query(`SELECT author_id, name, meta, featured, jsonb_array_length(level_data) AS notes,
                 COALESCE((SELECT MAX((e->>'time')::float) FROM jsonb_array_elements(level_data) e), 0) AS last_time FROM levels WHERE id = $1`, [levelId]);
             const row = lvl.rows[0];
             counted = !!row && row.author_id !== me && !req.auth.imp;   // viewing-as-player sessions never earn stats
@@ -1008,6 +1050,8 @@ app.post("/api/stats/game", authenticate, async (req, res) => {
                         else logActivity(me, req.auth.username, "played", levelId, row.name, { pct }, "played:" + levelId + ":" + todayKey());
                     } catch (e) { console.error("challenge score", e.message); }
                     if (completed) {
+                        let firstClear = false;
+                        try { firstClear = !(await pool.query("SELECT 1 FROM level_completions WHERE user_id = $1 AND level_id = $2", [me, levelId])).rows.length; } catch (e) {}
                         await pool.query(
                             `INSERT INTO level_completions (user_id, level_id, best_score) VALUES ($1, $2, $3)
                              ON CONFLICT (user_id, level_id) DO UPDATE SET best_score = GREATEST(level_completions.best_score, EXCLUDED.best_score), completed_at = NOW()`,
@@ -1019,12 +1063,14 @@ app.post("/api/stats/game", authenticate, async (req, res) => {
                                 if (wc.rows.length) await pool.query("UPDATE users SET bonus_stars = bonus_stars + $2 WHERE id = $1", [me, appSettings.weeklyBonusStars]);
                             }
                         } catch (e) { console.error("weekly claim", e.message); }
+                        if (firstClear && xmasOn()) { try { await pool.query("UPDATE users SET coins = coins + $2 WHERE id = $1", [me, row.featured ? 15 : 5]); } catch (e) { console.error("coins", e.message); } }
                         if (eventOn()) {   // Thanksgiving badges
                             try {
                                 if ((((row.meta || {}).tags) || []).includes(EVENT.tag)) {
-                                    if (await awardBadge(me, "tg_feast")) newBadges.push("tg_feast");
-                                    const q = await pool.query(`SELECT COUNT(*)::int AS total, COUNT(c.level_id)::int AS done FROM levels l LEFT JOIN level_completions c ON c.level_id = l.id AND c.user_id = $1 WHERE l.meta->'tags' @> to_jsonb($2::text)`, [me, EVENT.tag]);
-                                    if (q.rows[0].total >= 3 && q.rows[0].done >= q.rows[0].total && await awardBadge(me, "tg_banquet")) newBadges.push("tg_banquet");
+                                    const before = (await pool.query("SELECT event_badges FROM users WHERE id = $1", [me])).rows[0].event_badges || [];
+                                    await syncEventBadges(me);
+                                    const after = (await pool.query("SELECT event_badges FROM users WHERE id = $1", [me])).rows[0].event_badges || [];
+                                    for (const id of after) if (!before.includes(id)) newBadges.push(id);
                                 }
                                 if (req.body.flawless === true && await awardBadge(me, "tg_gratitude")) newBadges.push("tg_gratitude");
                             } catch (e) { console.error("event badges", e.message); }
@@ -1073,6 +1119,67 @@ app.get("/api/daily", async (req, res) => {
         }
         res.json({ success: true, bonusStars: dailyBonus(), claimed, level: row ? publicLevel(row) : null });
     } catch (error) { res.status(500).json({ success: false, message: "Could not load the daily level" }); }
+});
+
+
+// ---------------------------------------------------------------------------
+// CHRISTMAS: locker / shop / advent calendar (all state lives on the users row: coins, xmas_items, advent_days)
+// ---------------------------------------------------------------------------
+async function xmasCheckComplete(userId) {   // owning 85% of the Christmas items gives the animated Yuletide frame + badge
+    const u = await fetchUser(userId); if (!u) return false;
+    const have = XMAS_ITEMS.filter(it => ownsXmas(u, it.kind, it.id)).length;
+    if (have >= XMAS_NEED) {
+        await pool.query("UPDATE users SET xmas_items = array_append(xmas_items, $2) WHERE id = $1 AND NOT ($2 = ANY(xmas_items))", [userId, xmasKey(XMAS_REWARD)]);
+        await awardBadge(userId, "xm_complete");
+    }
+    return have >= XMAS_NEED;
+}
+async function xmasState(userId) {
+    const u = await fetchUser(userId);
+    const owned = new Set(u.xmas_items || []), claimed = (u.advent_days || []).map(Number);
+    const items = XMAS_ITEMS.map(it => ({ key: xmasKey(it), kind: it.kind, id: it.id, name: it.name, price: it.price, adventDay: it.adventDay, owned: owned.has(xmasKey(it)) }));
+    const have = items.filter(i => i.owned).length;
+    return { success: true, on: xmasOn(), coins: u.coins || 0, items, have, total: XMAS_ITEMS.length, need: XMAS_NEED,
+        reward: Object.assign({ key: xmasKey(XMAS_REWARD), owned: owned.has(xmasKey(XMAS_REWARD)) }, XMAS_REWARD),
+        advent: { today: adventToday(), claimed, days: ADVENT } };
+}
+app.get("/api/xmas/state", authenticate, async (req, res) => {
+    try { await xmasCheckComplete(req.auth.userId); res.json(await xmasState(req.auth.userId)); }
+    catch (e) { console.error("xmas state", e.message); res.status(500).json({ success: false, message: "Could not load the Christmas locker" }); }
+});
+app.post("/api/xmas/advent/claim", authenticate, rateLimit("advent", 60, 60 * 60 * 1000), async (req, res) => {
+    try {
+        const day = Number(req.body.day), today = adventToday();
+        if (!xmasOn() && !process.env.ADVENT_DAY) return res.status(400).json({ success: false, message: "The advent calendar is not open." });
+        if (!Number.isInteger(day) || day < 1 || day > 30) return res.status(400).json({ success: false, message: "Pick a day from 1 to 30." });
+        if (today < 1) return res.status(400).json({ success: false, message: "The calendar opens on December 1st." });
+        if (today > 30) return res.status(400).json({ success: false, message: "The advent calendar has ended." });
+        if (day > today) return res.status(400).json({ success: false, message: "That door opens on December " + day + "." });
+        const reward = ADVENT[day - 1];
+        const r = await pool.query("UPDATE users SET advent_days = array_append(advent_days, $2), coins = coins + $3 WHERE id = $1 AND NOT ($2 = ANY(advent_days)) RETURNING advent_days", [req.auth.userId, String(day), reward.coins]);
+        if (!r.rows.length) return res.status(400).json({ success: false, message: "You already opened that door." });
+        if (reward.item) await pool.query("UPDATE users SET xmas_items = array_append(xmas_items, $2) WHERE id = $1 AND NOT ($2 = ANY(xmas_items))", [req.auth.userId, reward.item]);
+        const n = r.rows[0].advent_days.length, newBadges = [];
+        if (n >= 1 && await awardBadge(req.auth.userId, "xm_first")) newBadges.push("xm_first");
+        if (n >= 15 && await awardBadge(req.auth.userId, "xm_advent15")) newBadges.push("xm_advent15");
+        if (n >= 30 && await awardBadge(req.auth.userId, "xm_advent30")) newBadges.push("xm_advent30");
+        const done = await xmasCheckComplete(req.auth.userId);
+        res.json(Object.assign(await xmasState(req.auth.userId), { got: { day, coins: reward.coins, item: reward.item }, newBadges, completed: done, user: publicUser(await fetchUser(req.auth.userId)) }));
+    } catch (e) { console.error("advent", e.message); res.status(500).json({ success: false, message: "Could not open that door" }); }
+});
+app.post("/api/xmas/shop/buy", authenticate, rateLimit("shop", 60, 60 * 60 * 1000), async (req, res) => {
+    try {
+        if (!xmasOn()) return res.status(400).json({ success: false, message: "The Christmas shop is closed." });
+        const it = XMAS_ITEMS.find(x => xmasKey(x) === String(req.body.item));
+        if (!it || !it.price) return res.status(400).json({ success: false, message: "That item is not for sale." });
+        const r = await pool.query("UPDATE users SET coins = coins - $2, xmas_items = array_append(xmas_items, $3) WHERE id = $1 AND coins >= $2 AND NOT ($3 = ANY(xmas_items)) RETURNING coins", [req.auth.userId, it.price, xmasKey(it)]);
+        if (!r.rows.length) {
+            const u = await fetchUser(req.auth.userId);
+            return res.status(400).json({ success: false, message: ownsXmas(u, it.kind, it.id) ? "You already own that." : "Not enough coins." });
+        }
+        const done = await xmasCheckComplete(req.auth.userId);
+        res.json(Object.assign(await xmasState(req.auth.userId), { bought: xmasKey(it), completed: done, user: publicUser(await fetchUser(req.auth.userId)) }));
+    } catch (e) { console.error("shop", e.message); res.status(500).json({ success: false, message: "Could not buy that" }); }
 });
 
 app.patch("/api/profile/cosmetics", authenticate, async (req, res) => {
@@ -4185,19 +4292,17 @@ app.post("/api/admin/backup/finish", requireAdmin, async (req, res) => {
 });
 
 async function startServer() {
-    try {
-        await initializeDatabase();
-        await bwLoad();
-        await seedOfficialLevels();
-        await seedThanksgivingLevels();
-        server.listen(PORT, () => {
-            console.log(`06-Tiles Backend v3 running on port ${PORT}`);
-            console.log("PostgreSQL database initialized; Socket.IO battle server ready");
-        });
-    } catch (error) {
-        console.error("Database initialization failed:", error);
-        process.exit(1);
+    // Open the port first so Render's proxy always finds the service (no 502 while the database wakes up), then prepare the database with retries.
+    server.keepAliveTimeout = 120000; server.headersTimeout = 125000;   // longer than Render's proxy keep-alive, otherwise it sees "connection reset" = 502
+    server.listen(PORT, () => console.log(`06-Tiles Backend v3 running on port ${PORT}`));
+    for (let attempt = 1; ; attempt++) {
+        try { await initializeDatabase(); break; }
+        catch (error) { console.error("Database initialization failed (attempt " + attempt + "):", error && error.message); await new Promise(r => setTimeout(r, Math.min(30000, 2000 * attempt))); }
     }
+    try { await bwLoad(); } catch (e) { console.warn("bwLoad", e.message); }
+    try { await seedOfficialLevels(); } catch (e) { console.warn("seedOfficialLevels", e.message); }
+    try { await seedThanksgivingLevels(); } catch (e) { console.warn("seedThanksgivingLevels", e.message); }
+    console.log("PostgreSQL database initialized; Socket.IO battle server ready");
 }
 
 startServer();
