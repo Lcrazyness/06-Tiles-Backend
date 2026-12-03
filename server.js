@@ -96,6 +96,12 @@ process.on("uncaughtException", e => console.error("uncaughtException (ignored):
 
 // ---- memory protection (Render free = 512 MB): only a few heavy downloads (full levels, audio, decor, backups) may run at once; the rest wait their turn ----
 try { require("v8").setFlagsFromString("--max-old-space-size=300"); } catch (e) {}
+// Diagnostics: during the first 3 minutes after a start (and whenever memory is high) every request is logged with the memory it met, so a restart shows what was running.
+app.use((req, res, next) => {
+    const m = process.memoryUsage();
+    if (process.uptime() < 180 || m.rss > 200e6) { console.log("REQ " + req.method + " " + req.originalUrl.slice(0, 90) + " rss " + Math.round(m.rss / 1e6) + "MB up " + Math.round(process.uptime()) + "s"); }
+    next();
+});
 const HEAVY_RE = /^\/api\/(levels\/[0-9a-f-]{36}$|offline\/|cloud|admin\/backup|songs\/[^/]+\/audio)/i;   // video streaming is NOT limited (it is range-based and slow)
 let heavyActive = 0; const heavyWait = [];
 function heavyNext() { while (heavyActive < 2 && heavyWait.length) { const w = heavyWait.shift(); heavyActive++; w(); } }
@@ -107,7 +113,7 @@ app.use((req, res, next) => {
     res.on("finish", release); res.on("close", release);
     heavyWait.push(() => next()); heavyNext();
 });
-setInterval(() => { const m = process.memoryUsage(); if (m.heapUsed > 200e6 || m.rss > 250e6) console.warn("MEM heap " + Math.round(m.heapUsed / 1e6) + "MB rss " + Math.round(m.rss / 1e6) + "MB heavy " + heavyActive + "/" + heavyWait.length); }, 15000).unref();
+setInterval(() => { const m = process.memoryUsage(); if (m.heapUsed > 200e6 || m.rss > 150e6) console.warn("MEM heap " + Math.round(m.heapUsed / 1e6) + "MB rss " + Math.round(m.rss / 1e6) + "MB heavy " + heavyActive + "/" + heavyWait.length); }, 3000).unref();
 app.use(cors({ origin: true, credentials: true }));
 app.use((req, res, next) => req.path === "/api/admin/backup/import" ? next() : express.json({ limit: "16mb" })(req, res, next));   // the restore route has its own, bigger limit
 
