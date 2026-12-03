@@ -337,6 +337,14 @@ async function initializeDatabase() {
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS coins INTEGER NOT NULL DEFAULT 0");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS xmas_items TEXT[] NOT NULL DEFAULT '{}'");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS advent_days TEXT[] NOT NULL DEFAULT '{}'");
+    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS chest_n INTEGER NOT NULL DEFAULT 0");
+    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS chest_p INTEGER NOT NULL DEFAULT 0");
+    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS chest_opened INTEGER NOT NULL DEFAULT 0");
+    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS potions_luck INTEGER NOT NULL DEFAULT 0");
+    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS luck_until BIGINT NOT NULL DEFAULT 0");
+    await pool.query("CREATE TABLE IF NOT EXISTS chest_pickups (user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, slot BIGINT NOT NULL, level_id TEXT NOT NULL, tile INTEGER NOT NULL, at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (user_id, slot, level_id, tile))");
+    await pool.query("CREATE TABLE IF NOT EXISTS chest_log (id BIGSERIAL PRIMARY KEY, user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, at TIMESTAMPTZ NOT NULL DEFAULT NOW(), chest TEXT NOT NULL, tier INTEGER NOT NULL, item TEXT NOT NULL, roll NUMERIC(8,4) NOT NULL, need NUMERIC(8,4), dupe BOOLEAN NOT NULL DEFAULT FALSE, lucky BOOLEAN NOT NULL DEFAULT FALSE)");
+    await pool.query("CREATE INDEX IF NOT EXISTS chest_log_user ON chest_log (user_id, id DESC)");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS ranked_wins INTEGER NOT NULL DEFAULT 0");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS ranked_losses INTEGER NOT NULL DEFAULT 0");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS cosmetics JSONB NOT NULL DEFAULT '{}'::jsonb");
@@ -474,7 +482,7 @@ const DIFF_RANK_SQL = "CASE l.difficulty WHEN 'Easy' THEN 1 WHEN 'Normal' THEN 2
 // creator points = how many of YOUR levels are rated.
 const USER_FULL = `u.id, u.username, u.email, u.profile_icon, u.created_at, u.games_played, u.games_completed,
     u.total_score, u.best_score, u.total_notes_hit, u.battle_wins, u.battle_losses, u.rank_rp, u.ranked_wins, u.ranked_losses,
-    u.banned_until, u.ban_reason, u.pending_warning, u.is_admin, u.muted_until, u.event_badges, u.event_days, u.coins, u.xmas_items, u.advent_days,
+    u.banned_until, u.ban_reason, u.pending_warning, u.is_admin, u.muted_until, u.event_badges, u.event_days, u.coins, u.xmas_items, u.advent_days, u.chest_n, u.chest_p, u.chest_opened, u.potions_luck, u.luck_until,
     (COALESCE((SELECT SUM(l.rated_stars) FROM level_completions c JOIN levels l ON l.id = c.level_id WHERE c.user_id = u.id AND l.featured), 0) + u.bonus_stars)::int AS stars, u.elo, u.cosmetics, u.flags,
     ((SELECT COUNT(*) FROM levels l WHERE l.author_id = u.id AND l.featured) + u.bonus_creator)::int AS creator_points,
     (COALESCE((SELECT SUM(${LIST_POINTS_SQL}) FROM level_completions c JOIN levels l ON l.id = c.level_id WHERE c.user_id = u.id AND l.list_position IS NOT NULL), 0) + u.bonus_extreme)::int AS extreme_points,
@@ -574,6 +582,80 @@ const ADVENT = Array.from({ length: 30 }, (_, i) => { const day = i + 1; const i
     return { day, coins: day === 30 ? 200 : day % 10 === 0 ? 100 : day % 5 === 0 ? 60 : 40, item: it ? xmasKey(it) : null }; });
 for (const it of XMAS_ITEMS) { (COSMETICS[it.kind] = COSMETICS[it.kind] || { default: () => true })[it.id] = u => ownsXmas(u, it.kind, it.id); }
 COSMETICS.frame.yuletide = u => ownsXmas(u, "frame", "yuletide");
+// ===================== ARCTIC CHESTS =====================
+// Every 3 minutes (a "slot") the server picks a few levels that carry chests; chest tiles are chosen by a seeded hash so
+// every player sees the same ones without anything being stored. Tiles are numbered in the order the game plays them.
+const CH = { slotMs: 180000, levels: 3, tileChance: 0.20, maxTiles: 4, minTiles: 20, premiumChance: 0.20, pickCapPerHour: 40, luckMs: 15 * 60 * 1000, luckBoost: 1.25, potionPrice: 15, dupeRefund: 1, history: 25 };
+const CH_TIERS = ["Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Celestial", "Admin"];
+const CH_ITEMS = [
+    { tier: 0, kind: "tile", id: "glacier", name: "Glacier Tiles", sell: 2 },
+    { tier: 1, kind: "fx", id: "icicle", name: "Icicle Spark", sell: 5 },
+    { tier: 2, kind: "theme", id: "polarnight", name: "Polar Night Menu", sell: 12 },
+    { tier: 3, kind: "death", id: "avalanche", name: "Avalanche", sell: 30 },
+    { tier: 4, kind: "buddy", id: "penguin", name: "Penguin 🐧", sell: 70 },
+    { tier: 5, kind: "win", id: "auroraburst", name: "Aurora Burst", sell: 150 },
+    { tier: 6, kind: "frame", id: "cryocore", name: "Cryo Core (animated)", sell: 350 },
+    { tier: 7, kind: "pack", id: "admin", name: "Admin Pack (animated)", sell: 0 }
+];
+const CH_ADMIN_PARTS = [["death", "banhammer"], ["win", "unban"], ["tile", "adminglow"], ["frame", "adminhalo"], ["buddy", "adminchest"], ["theme", "adminnight"]];
+// odds in parts-per-million for tiers 1..7 (tier 0 = whatever is left, so each chest adds up to exactly 100%)
+const CH_PPM = { n: [0, 200000, 100000, 50000, 20000, 10000, 5000, 500], p: [0, 230000, 140000, 90000, 30000, 20000, 9000, 1000] };
+const CH_NAMES = { n: "Arctic Chest", p: "Premium Arctic Chest" };
+for (const it of CH_ITEMS) if (it.kind !== "pack") (COSMETICS[it.kind] = COSMETICS[it.kind] || { default: () => true })[it.id] = u => ownsXmas(u, it.kind, it.id);
+for (const [k, id] of CH_ADMIN_PARTS) (COSMETICS[k] = COSMETICS[k] || { default: () => true })[id] = u => ownsXmas(u, "pack", "admin");
+const chKey = it => it.kind + ":" + it.id;
+function chWeights(type, lucky) {
+    const w = CH_PPM[type].slice();
+    if (lucky) for (let t = 2; t <= 6; t++) w[t] = Math.round(w[t] * CH.luckBoost);   // luck only lifts the rare tiers, never the Admin tier
+    w[0] = 1000000 - w.slice(1).reduce((a, b) => a + b, 0);
+    return w;
+}
+const luckOn = u => Number(u.luck_until) > Date.now();
+function chRoll(type, lucky) {
+    const w = chWeights(type, lucky), roll = crypto.randomInt(0, 1000000);
+    const cumRare = new Array(9).fill(0); for (let t = 7; t >= 0; t--) cumRare[t] = cumRare[t + 1] + w[t];
+    let tier = 0; for (let t = 7; t >= 0; t--) if (roll >= cumRare[t + 1] && roll < cumRare[t]) { tier = t; break; }
+    const need = tier < 7 ? cumRare[tier + 1] : null;   // the next rarer tier needed a roll BELOW this
+    return { tier, roll: roll / 10000, need: need === null ? null : need / 10000, missedBy: need === null ? null : Math.max(0, (roll - need) / 10000), basePct: CH_PPM[type][tier] ? CH_PPM[type][tier] / 10000 : chWeights(type, false)[0] / 10000 };
+}
+function h32(str) { let h = 2166136261 >>> 0; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } h ^= h >>> 16; h = Math.imul(h, 2246822507) >>> 0; h ^= h >>> 13; h = Math.imul(h, 3266489909) >>> 0; h ^= h >>> 16; return h >>> 0; }
+const h01 = str => h32(str) / 4294967296;
+const chSlot = () => Math.floor(Date.now() / CH.slotMs);
+let chElig = { at: 0, rows: [] }, chSpawn = { slot: -1, list: [] };
+async function chEligible() {
+    if (Date.now() - chElig.at > (chElig.rows.length ? 600000 : 30000)) {
+        const r = await pool.query("SELECT id::text AS id, jsonb_array_length(level_data) AS n FROM levels WHERE jsonb_typeof(level_data) = 'array' AND jsonb_array_length(level_data) >= $1", [CH.minTiles]);
+        chElig = { at: Date.now(), rows: r.rows.map(x => ({ id: x.id, n: Number(x.n) })) };
+    }
+    return chElig.rows;
+}
+async function chSpawns(slot = chSlot()) {
+    if (chSpawn.slot === slot && chSpawn.list.length) return chSpawn.list;
+    const rows = await chEligible();
+    const picked = rows.map(r => ({ r, h: h32(slot + ":L:" + r.id) })).sort((a, b) => a.h - b.h).slice(0, CH.levels).map(x => x.r);
+    const list = picked.map(r => {
+        const type = h01(slot + ":T:" + r.id) < CH.premiumChance ? "p" : "n";
+        const cand = []; for (let i = 0; i < r.n; i++) { const sc = h01(slot + ":" + r.id + ":" + i); if (sc < CH.tileChance) cand.push([sc, i]); }
+        if (!cand.length) cand.push([0, h32(slot + ":F:" + r.id) % r.n]);
+        const tiles = cand.sort((a, b) => a[0] - b[0]).slice(0, CH.maxTiles).map(x => x[1]).sort((a, b) => a - b);
+        return { id: r.id, type, tiles, n: r.n };
+    });
+    chSpawn = { slot, list };
+    return list;
+}
+const chestFeed = []; let chestFeedSeq = 0;
+function chAnnounce(user, type, item, tier, pct) {
+    const ev = { id: ++chestFeedSeq, t: Date.now(), user, chest: CH_NAMES[type], item: item.name, tier: CH_TIERS[tier], pct };
+    chestFeed.push(ev); if (chestFeed.length > 30) chestFeed.shift();
+    try { io.emit("chest_announce", ev); } catch (e) {}
+}
+setInterval(() => { pool.query("DELETE FROM chest_pickups WHERE slot < $1", [chSlot() - 20]).catch(() => {}); pool.query("DELETE FROM chest_log WHERE at < NOW() - INTERVAL '14 days'").catch(() => {}); }, 30 * 60 * 1000).unref();
+const chSellPrice = key => {
+    const c = CH_ITEMS.find(x => chKey(x) === key); if (c) return c.sell;
+    const x = XMAS_ITEMS.find(it => xmasKey(it) === key); if (x) return x.price ? Math.max(1, Math.round(x.price / 2)) : 20;
+    return 0;
+};
+
 COSMETICS.theme = Object.assign({ default: () => true }, COSMETICS.theme); COSMETICS.death = Object.assign({ default: () => true }, COSMETICS.death); COSMETICS.win = Object.assign({ default: () => true }, COSMETICS.win);
 const buddyOf = (cosmetics, turkeyUnlocked) => { const w = (cosmetics || {}).buddy; if (w && w !== "none") return w; return turkeyUnlocked && w === undefined ? "turkey" : "none"; };   // for rows that only know the stored choice
 function cosmeticState(u) {
@@ -622,6 +704,10 @@ function publicUser(user, includeEmail = true) {
             battleLosses: user.battle_losses
         }
     };
+    if (includeEmail) {
+        out.chests = { n: user.chest_n || 0, p: user.chest_p || 0, opened: user.chest_opened || 0 };
+        out.potions = { luck: user.potions_luck || 0 }; out.luckUntil = Number(user.luck_until) || 0;
+    }
     if (includeEmail) { out.warning = user.pending_warning || null; out.unlocked = cos.unlocked; }
     return out;
 }
@@ -815,7 +901,7 @@ function sanitizeLevel(body) {
     if (Number.isInteger(Number(level.songId)) && Number(level.songId) > 0) meta.songId = Number(level.songId);
     return {
         name, notes, icon, meta, decor: sanitizeDecor(level.decor),
-        audio: typeof level.audio === "string" && /^data:audio\//.test(level.audio) && level.audio.length <= 4300000 ? level.audio : null,
+        audio: typeof level.audio === "string" && /^data:audio\//.test(level.audio) && level.audio.length <= 5700000 ? level.audio : null,
         effects: sanitizeEffects(level.effects),
         lives: clampInt(level.lives, 1, 10, 3),
         fps: clampInt(level.fps, 10, 240, 60),
@@ -1195,6 +1281,114 @@ app.post("/api/xmas/shop/buy", authenticate, rateLimit("shop", 60, 60 * 60 * 100
         const done = await xmasCheckComplete(req.auth.userId);
         res.json(Object.assign(await xmasState(req.auth.userId), { bought: xmasKey(it), completed: done, user: publicUser(await fetchUser(req.auth.userId)) }));
     } catch (e) { console.error("shop", e.message); res.status(500).json({ success: false, message: "Could not buy that" }); }
+});
+
+
+// ---------------------------------------------------------------------------
+// ARCTIC CHEST routes
+// ---------------------------------------------------------------------------
+function chMe(u) { return { chestN: u.chest_n || 0, chestP: u.chest_p || 0, opened: u.chest_opened || 0, potions: u.potions_luck || 0, luckUntil: Number(u.luck_until) || 0, coins: u.coins || 0 }; }
+app.get("/api/chest/state", async (req, res) => {
+    try {
+        const uid = optionalUserId(req), list = await chSpawns(), slot = chSlot();
+        const since = Number(req.query.since) || 0;
+        const out = { success: true, now: Date.now(), slot, nextAt: (slot + 1) * CH.slotMs, spawns: list.map(x => ({ id: x.id, type: x.type })), feed: chestFeed.filter(e => e.id > since && Date.now() - e.t < 5 * 60 * 1000), feedSeq: chestFeedSeq };
+        if (uid) { const u = await fetchUser(uid); if (u) out.me = chMe(u); }
+        res.set("Cache-Control", "no-store"); res.json(out);
+    } catch (e) { console.error("chest state", e.message); res.status(500).json({ success: false, message: "Could not load chests" }); }
+});
+app.get("/api/chest/level/:id", async (req, res) => {
+    try {
+        const slot = chSlot(), hit = (await chSpawns()).find(x => x.id === req.params.id);
+        res.set("Cache-Control", "no-store");
+        res.json({ success: true, slot, now: Date.now(), nextAt: (slot + 1) * CH.slotMs, type: hit ? hit.type : null, tiles: hit ? hit.tiles : [], n: hit ? hit.n : 0 });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not load chests" }); }
+});
+app.post("/api/chest/pickup", authenticate, rateLimit("chestpick", 120, 60 * 60 * 1000), async (req, res) => {
+    try {
+        const slot = Number(req.body.slot), levelId = String(req.body.levelId || ""), tile = Number(req.body.tile), cur = chSlot();
+        if (!Number.isInteger(slot) || slot > cur || slot < cur - 3 || !Number.isInteger(tile)) return res.status(400).json({ success: false, message: "That chest is gone." });
+        const hit = (await chSpawns(slot)).find(x => x.id === levelId);
+        if (!hit || !hit.tiles.includes(tile)) return res.status(400).json({ success: false, message: "No chest there." });
+        const recent = await pool.query("SELECT COUNT(*)::int AS c FROM chest_pickups WHERE user_id = $1 AND at > NOW() - INTERVAL '1 hour'", [req.auth.userId]);
+        if (recent.rows[0].c >= CH.pickCapPerHour) return res.status(429).json({ success: false, message: "You found a lot of chests this hour - come back soon!" });
+        const ins = await pool.query("INSERT INTO chest_pickups (user_id, slot, level_id, tile) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING tile", [req.auth.userId, slot, levelId, tile]);
+        if (!ins.rows.length) return res.json({ success: true, already: true });
+        const col = hit.type === "p" ? "chest_p" : "chest_n";
+        const r = await pool.query(`UPDATE users SET ${col} = ${col} + 1 WHERE id = $1 RETURNING chest_n, chest_p`, [req.auth.userId]);
+        res.json({ success: true, type: hit.type, name: CH_NAMES[hit.type], chestN: r.rows[0].chest_n, chestP: r.rows[0].chest_p });
+    } catch (e) { console.error("chest pickup", e.message); res.status(500).json({ success: false, message: "Could not pick up the chest" }); }
+});
+app.get("/api/chest/odds", (req, res) => {
+    const tbl = type => ({ name: CH_NAMES[type], base: chWeights(type, false).map(x => x / 10000), lucky: chWeights(type, true).map(x => x / 10000) });
+    res.json({ success: true, tiers: CH_TIERS, items: CH_ITEMS.map(it => ({ tier: it.tier, name: it.name, kind: it.kind, id: it.id, sell: it.sell })), luckBoost: CH.luckBoost, n: tbl("n"), p: tbl("p"), announceUnder: 5, adminParts: CH_ADMIN_PARTS });
+});
+app.post("/api/chest/open", authenticate, rateLimit("chestopen", 200, 60 * 60 * 1000), async (req, res) => {
+    const uid = req.auth.userId, type = req.body.type === "p" ? "p" : "n", count = [1, 3, 5, 10].includes(Number(req.body.count)) ? Number(req.body.count) : 1, col = type === "p" ? "chest_p" : "chest_n";
+    let taken = false;
+    try {
+        const dec = await pool.query(`UPDATE users SET ${col} = ${col} - $2 WHERE id = $1 AND ${col} >= $2 RETURNING luck_until`, [uid, count]);
+        if (!dec.rows.length) return res.status(400).json({ success: false, message: "You don't have " + count + " " + CH_NAMES[type] + (count > 1 ? "s" : "") + "." });
+        taken = true;
+        const lucky = Number(dec.rows[0].luck_until) > Date.now();
+        const u = await fetchUser(uid), owned = new Set(u.xmas_items || []), results = [], newKeys = []; let refund = 0;
+        for (let i = 0; i < count; i++) {
+            const r = chRoll(type, lucky), it = CH_ITEMS[r.tier], key = chKey(it), dupe = owned.has(key);
+            if (dupe) refund += CH.dupeRefund; else { owned.add(key); newKeys.push(key); }
+            results.push({ roll: r.roll, tier: r.tier, tierName: CH_TIERS[r.tier], item: { key, name: it.name, kind: it.kind, id: it.id }, dupe, need: r.need, missedBy: r.missedBy, pct: r.basePct });
+        }
+        await pool.query("UPDATE users SET xmas_items = (SELECT COALESCE(array_agg(DISTINCT x), '{}') FROM unnest(xmas_items || $2::text[]) x), coins = coins + $3, chest_opened = chest_opened + $4 WHERE id = $1", [uid, newKeys, refund, count]);
+        taken = false;
+        for (const r of results) {
+            pool.query("INSERT INTO chest_log (user_id, chest, tier, item, roll, need, dupe, lucky) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [uid, type, r.tier, r.item.name, r.roll, r.need, r.dupe, lucky]).catch(() => {});
+            if (r.pct < 5) chAnnounce(u.username, type, CH_ITEMS[r.tier], r.tier, r.pct);
+        }
+        const fresh = await fetchUser(uid);
+        res.json({ success: true, type, count, lucky, refund, results, me: chMe(fresh), user: publicUser(fresh) });
+    } catch (e) {
+        console.error("chest open", e.message);
+        if (taken) pool.query(`UPDATE users SET ${col} = ${col} + $2 WHERE id = $1`, [uid, count]).catch(() => {});
+        res.status(500).json({ success: false, message: "Could not open the chest - nothing was used." });
+    }
+});
+app.get("/api/chest/history", authenticate, async (req, res) => {
+    try {
+        const r = await pool.query("SELECT chest, tier, item, roll::float AS roll, need::float AS need, dupe, lucky, extract(epoch FROM at) * 1000 AS at FROM chest_log WHERE user_id = $1 ORDER BY id DESC LIMIT $2", [req.auth.userId, CH.history]);
+        res.json({ success: true, rolls: r.rows.map(x => ({ chest: x.chest, tier: x.tier, tierName: CH_TIERS[x.tier], item: x.item, roll: x.roll, need: x.need, missedBy: x.need === null ? null : Math.max(0, x.roll - x.need), dupe: x.dupe, lucky: x.lucky, at: Number(x.at) })) });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not load your rolls" }); }
+});
+app.post("/api/potion/buy", authenticate, rateLimit("potionbuy", 60, 60 * 60 * 1000), async (req, res) => {
+    try {
+        if (req.body.kind !== "luck") return res.status(400).json({ success: false, message: "Unknown potion." });
+        const qty = Math.max(1, Math.min(10, Math.floor(Number(req.body.qty) || 1))), cost = CH.potionPrice * qty;
+        const r = await pool.query("UPDATE users SET coins = coins - $2, potions_luck = potions_luck + $3 WHERE id = $1 AND coins >= $2 RETURNING id", [req.auth.userId, cost, qty]);
+        if (!r.rows.length) return res.status(400).json({ success: false, message: "Not enough coins (a Luck Potion costs " + CH.potionPrice + ")." });
+        const u = await fetchUser(req.auth.userId); res.json({ success: true, me: chMe(u), user: publicUser(u) });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not buy that." }); }
+});
+app.post("/api/potion/use", authenticate, async (req, res) => {
+    try {
+        if (req.body.kind !== "luck") return res.status(400).json({ success: false, message: "Unknown potion." });
+        const now = Date.now();
+        const r = await pool.query("UPDATE users SET potions_luck = potions_luck - 1, luck_until = $2 WHERE id = $1 AND potions_luck > 0 AND luck_until <= $3 RETURNING id", [req.auth.userId, now + CH.luckMs, now]);
+        if (!r.rows.length) {
+            const u = await fetchUser(req.auth.userId);
+            return res.status(400).json({ success: false, message: Number(u.luck_until) > now ? "Luck is already active." : "You have no Luck Potions." });
+        }
+        const u = await fetchUser(req.auth.userId); res.json({ success: true, me: chMe(u), user: publicUser(u) });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not use that." }); }
+});
+app.post("/api/locker/sell", authenticate, rateLimit("lockersell", 120, 60 * 60 * 1000), async (req, res) => {
+    try {
+        const key = String(req.body.key || ""), price = chSellPrice(key);
+        if (!price || key === "frame:yuletide" || key === "pack:admin") return res.status(400).json({ success: false, message: "That item can't be sold." });
+        const u = await fetchUser(req.auth.userId), [kind, id] = key.split(":");
+        if (!(u.xmas_items || []).includes(key)) return res.status(400).json({ success: false, message: "You don't own that." });
+        if ((cosmeticState(u).equipped || {})[kind] === id) return res.status(400).json({ success: false, message: "Unequip it first." });
+        const r = await pool.query("UPDATE users SET xmas_items = array_remove(xmas_items, $2), coins = coins + $3 WHERE id = $1 AND $2 = ANY(xmas_items) RETURNING coins", [req.auth.userId, key, price]);
+        if (!r.rows.length) return res.status(400).json({ success: false, message: "You don't own that." });
+        const f = await fetchUser(req.auth.userId); res.json({ success: true, sold: key, price, me: chMe(f), user: publicUser(f) });
+    } catch (e) { console.error("sell", e.message); res.status(500).json({ success: false, message: "Could not sell that." }); }
 });
 
 app.patch("/api/profile/cosmetics", authenticate, async (req, res) => {
