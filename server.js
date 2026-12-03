@@ -95,14 +95,15 @@ process.on("unhandledRejection", e => console.error("unhandledRejection (ignored
 process.on("uncaughtException", e => console.error("uncaughtException (ignored):", e && (e.stack || e.message || e)));
 
 // ---- memory protection (Render free = 512 MB): only a few heavy downloads (full levels, audio, decor, backups) may run at once; the rest wait their turn ----
-try { require("v8").setFlagsFromString("--max-old-space-size=360"); } catch (e) {}
-const HEAVY_RE = /^\/api\/(levels\/[^/]+(\/(audio|decor|video))?$|offline\/|cloud|admin\/backup|songs|videos)/;
+try { require("v8").setFlagsFromString("--max-old-space-size=300"); } catch (e) {}
+const HEAVY_RE = /^\/api\/(levels\/[0-9a-f-]{36}$|offline\/|cloud|admin\/backup|songs\/[^/]+\/audio)/i;   // video streaming is NOT limited (it is range-based and slow)
 let heavyActive = 0; const heavyWait = [];
-function heavyNext() { while (heavyActive < 3 && heavyWait.length) { const w = heavyWait.shift(); heavyActive++; w(); } }
+function heavyNext() { while (heavyActive < 2 && heavyWait.length) { const w = heavyWait.shift(); heavyActive++; w(); } }
 app.use((req, res, next) => {
     if (req.method !== "GET" || !HEAVY_RE.test(req.path) || req.query.lite) return next();
-    if (heavyWait.length > 40) { res.set("Retry-After", "3"); return res.status(503).json({ success: false, message: "The server is busy - try again in a moment." }); }
-    let done = false; const release = () => { if (done) return; done = true; heavyActive--; heavyNext(); };
+    if (heavyWait.length > 400) { res.set("Retry-After", "3"); return res.status(503).json({ success: false, message: "The server is busy - try again in a moment." }); }
+    let done = false; const release = () => { if (done) return; done = true; clearTimeout(guard); heavyActive--; heavyNext(); };
+    const guard = setTimeout(release, 20000);   // a stalled request can never hold a slot for more than 20 s
     res.on("finish", release); res.on("close", release);
     heavyWait.push(() => next()); heavyNext();
 });
@@ -1650,14 +1651,26 @@ app.get("/api/offline/index", rateLimit("offidx", 120, 60 * 60 * 1000), async (r
     } catch (e) { console.error("offline index error:", e); res.status(500).json({ success: false, message: "Could not build the offline list" }); }
 });
 
+let levelColsNoAudio = null;
+async function levelCols() {   // every column except the (big) song, so it is only loaded when it is really needed
+    if (!levelColsNoAudio) levelColsNoAudio = (await pool.query("SELECT column_name FROM information_schema.columns WHERE table_name = 'levels' AND column_name <> 'audio' ORDER BY ordinal_position")).rows.map(r => '"' + r.column_name + '"').join(", ");
+    return levelColsNoAudio;
+}
 app.get("/api/levels/:id", async (req, res) => {
     try {
         if (!isUuid(req.params.id)) return res.status(404).json({ success: false, message: "Level not found" });
-        const result = await pool.query("SELECT * FROM levels WHERE id = $1", [req.params.id]);
+        const result = await pool.query(`SELECT ${await levelCols()}, (audio IS NOT NULL) AS has_audio FROM levels WHERE id = $1`, [req.params.id]);
         if (!result.rows.length) return res.status(404).json({ success: false, message: "Level not found" });
         const full = publicLevel(result.rows[0], true);
-        if (req.query.lite) full.audio = null;   // callers that fetch the music separately (as a cacheable file) skip the 33%-bigger inline copy
-        res.json(full);
+        full.audio = null;
+        if (req.query.lite) return res.json(full);   // callers that fetch the music separately skip the inline copy
+        const a = (await pool.query("SELECT audio FROM levels WHERE id = $1", [req.params.id])).rows[0];
+        const song = a && typeof a.audio === "string" && /^data:audio\/[a-z0-9.+-]+;base64,[A-Za-z0-9+\/=]*$/i.test(a.audio) ? a.audio : null;
+        if (!song) return res.json(full);
+        // write the song straight into the response (a data URL needs no JSON escaping): one copy in memory instead of four, and no gzip buffering
+        res.set("Content-Type", "application/json; charset=utf-8"); res.set("Cache-Control", "no-cache, no-transform");
+        const head = JSON.stringify(full);
+        res.write(head.slice(0, -1) + ',"audio":"'); res.write(song); res.end('"}');
     } catch (error) {
         console.error("Level fetch error:", error);
         res.status(500).json({ success: false, message: "Could not load level" });
