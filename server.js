@@ -61,7 +61,7 @@ function bwReport() {
 async function bwLoad() { try { const r = await pool.query("SELECT value FROM app_meta WHERE key = 'bandwidth'"); if (r.rows.length) { const d = JSON.parse(r.rows[0].value); if (d.month === bwMonth()) { bw.month = d.month; bw.cats = d.cats || {}; } } } catch (e) { console.warn("bandwidth load failed", e.message); } bwRoll(); }
 async function bwSave() { if (!bw.dirty) return; bw.dirty = false; try { await pool.query("INSERT INTO app_meta (key, value) VALUES ('bandwidth', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", [JSON.stringify({ month: bw.month, cats: bw.cats })]); } catch (e) { bw.dirty = true; } }
 setInterval(bwSave, 60000).unref();
-process.on("SIGTERM", () => { bwSave().finally(() => process.exit(0)); });
+process.on("SIGTERM", () => { const m = process.memoryUsage(); console.warn("SIGTERM received (Render is stopping this instance) - rss " + Math.round(m.rss / 1e6) + "MB heap " + Math.round(m.heapUsed / 1e6) + "MB ext " + Math.round(m.external / 1e6) + "MB uptime " + Math.round(process.uptime()) + "s"); bwSave().finally(() => process.exit(0)); });
 // gzip JSON/text responses (levels carry big JSON; this cuts outgoing bandwidth a lot). Falls back silently if the package is missing.
 try { app.use(require("compression")({ threshold: 1024 })); } catch (e) { console.warn("compression not installed; run npm install"); }
 const server = http.createServer(app);
@@ -107,7 +107,7 @@ app.use((req, res, next) => {
     res.on("finish", release); res.on("close", release);
     heavyWait.push(() => next()); heavyNext();
 });
-setInterval(() => { const m = process.memoryUsage(); if (m.heapUsed > 200e6) console.warn("MEM heap " + Math.round(m.heapUsed / 1e6) + "MB rss " + Math.round(m.rss / 1e6) + "MB heavy " + heavyActive + "/" + heavyWait.length); }, 15000).unref();
+setInterval(() => { const m = process.memoryUsage(); if (m.heapUsed > 200e6 || m.rss > 250e6) console.warn("MEM heap " + Math.round(m.heapUsed / 1e6) + "MB rss " + Math.round(m.rss / 1e6) + "MB heavy " + heavyActive + "/" + heavyWait.length); }, 15000).unref();
 app.use(cors({ origin: true, credentials: true }));
 app.use((req, res, next) => req.path === "/api/admin/backup/import" ? next() : express.json({ limit: "16mb" })(req, res, next));   // the restore route has its own, bigger limit
 
@@ -980,8 +980,9 @@ function requireAdmin(req, res, next) {
 // ---------------------------------------------------------------------------
 app.get("/", (req, res) => res.json({ success: true, message: "06-Tiles Backend is running", version: 3, realtime: true }));
 
+app.get("/api/ping", (req, res) => res.json({ ok: true }));   // instant, never touches the database (use this as Render's health check path)
 app.get("/api/health", async (req, res) => {
-    try { await pool.query("SELECT 1"); res.json({ success: true, database: "connected", online: lobby.size, bandwidth: bwReport() }); }
+    try { await Promise.race([pool.query("SELECT 1"), new Promise((_, no) => setTimeout(() => no(new Error("db slow")), 5000))]); res.json({ success: true, database: "connected", online: lobby.size, bandwidth: bwReport() }); }
     catch (error) { console.error("Health check error:", error); res.status(503).json({ success: false, database: "disconnected" }); }
 });
 
@@ -4516,7 +4517,7 @@ app.post("/api/admin/backup/finish", requireAdmin, async (req, res) => {
 async function startServer() {
     // Open the port first so Render's proxy always finds the service (no 502 while the database wakes up), then prepare the database with retries.
     server.keepAliveTimeout = 120000; server.headersTimeout = 125000;   // longer than Render's proxy keep-alive, otherwise it sees "connection reset" = 502
-    server.listen(PORT, () => console.log(`06-Tiles Backend v3 running on port ${PORT}`));
+    server.listen(PORT, () => console.log(`06-Tiles Backend v3 running on port ${PORT} (rss ${Math.round(process.memoryUsage().rss / 1e6)}MB, node ${process.version})`));
     for (let attempt = 1; ; attempt++) {
         try { await initializeDatabase(); break; }
         catch (error) { console.error("Database initialization failed (attempt " + attempt + "):", error && error.message); await new Promise(r => setTimeout(r, Math.min(30000, 2000 * attempt))); }
