@@ -347,6 +347,7 @@ async function initializeDatabase() {
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS chest_n INTEGER NOT NULL DEFAULT 0");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS chest_p INTEGER NOT NULL DEFAULT 0");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS chest_opened INTEGER NOT NULL DEFAULT 0");
+    await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS chest_up INTEGER NOT NULL DEFAULT 0");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS potions_luck INTEGER NOT NULL DEFAULT 0");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS luck_until BIGINT NOT NULL DEFAULT 0");
     await pool.query("CREATE TABLE IF NOT EXISTS chest_pickups (user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, slot BIGINT NOT NULL, level_id TEXT NOT NULL, tile INTEGER NOT NULL, at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (user_id, slot, level_id, tile))");
@@ -489,7 +490,7 @@ const DIFF_RANK_SQL = "CASE l.difficulty WHEN 'Easy' THEN 1 WHEN 'Normal' THEN 2
 // creator points = how many of YOUR levels are rated.
 const USER_FULL = `u.id, u.username, u.email, u.profile_icon, u.created_at, u.games_played, u.games_completed,
     u.total_score, u.best_score, u.total_notes_hit, u.battle_wins, u.battle_losses, u.rank_rp, u.ranked_wins, u.ranked_losses,
-    u.banned_until, u.ban_reason, u.pending_warning, u.is_admin, u.muted_until, u.event_badges, u.event_days, u.coins, u.xmas_items, u.advent_days, u.chest_n, u.chest_p, u.chest_opened, u.potions_luck, u.luck_until,
+    u.banned_until, u.ban_reason, u.pending_warning, u.is_admin, u.muted_until, u.event_badges, u.event_days, u.coins, u.xmas_items, u.advent_days, u.chest_n, u.chest_p, u.chest_opened, u.chest_up, u.potions_luck, u.luck_until,
     (COALESCE((SELECT SUM(l.rated_stars) FROM level_completions c JOIN levels l ON l.id = c.level_id WHERE c.user_id = u.id AND l.featured), 0) + u.bonus_stars)::int AS stars, u.elo, u.cosmetics, u.flags,
     ((SELECT COUNT(*) FROM levels l WHERE l.author_id = u.id AND l.featured) + u.bonus_creator)::int AS creator_points,
     (COALESCE((SELECT SUM(${LIST_POINTS_SQL}) FROM level_completions c JOIN levels l ON l.id = c.level_id WHERE c.user_id = u.id AND l.list_position IS NOT NULL), 0) + u.bonus_extreme)::int AS extreme_points,
@@ -592,7 +593,7 @@ COSMETICS.frame.yuletide = u => ownsXmas(u, "frame", "yuletide");
 // ===================== ARCTIC CHESTS =====================
 // Every 3 minutes (a "slot") the server picks a few levels that carry chests; chest tiles are chosen by a seeded hash so
 // every player sees the same ones without anything being stored. Tiles are numbered in the order the game plays them.
-const CH = { slotMs: 180000, levels: 3, tileChance: 0.20, maxTiles: 4, minTiles: 20, premiumChance: 0.20, pickCapPerHour: 40, luckMs: 15 * 60 * 1000, luckBoost: 1.25, potionPrice: 15, dupeRefund: 1, history: 25 };
+const CH = { slotMs: 180000, levels: 3, tileChance: 0.20, maxTiles: 20, minTiles: 20, premiumChance: 0.20, skipPrice: 50, skipCooldownMs: 8000, tileUpCosts: [40, 80, 150, 250, 400, 600], tileUpStep: 0.05, luckMs: 15 * 60 * 1000, luckBoost: 1.25, potionPrice: 15, dupeRefund: 1, history: 25 };
 const CH_TIERS = ["Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Celestial", "Admin"];
 const CH_ITEMS = [
     { tier: 0, kind: "tile", id: "glacier", name: "Glacier Tiles", sell: 2 },
@@ -627,7 +628,10 @@ function chRoll(type, lucky) {
 }
 function h32(str) { let h = 2166136261 >>> 0; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } h ^= h >>> 16; h = Math.imul(h, 2246822507) >>> 0; h ^= h >>> 13; h = Math.imul(h, 3266489909) >>> 0; h ^= h >>> 16; return h >>> 0; }
 const h01 = str => h32(str) / 4294967296;
-const chSlot = () => Math.floor(Date.now() / CH.slotMs);
+let chBump = 0, chLastSkip = 0;   // each paid skip moves everybody on to the next set of chests right away (saved, so a restart never repeats old sets)
+const chRealSlot = () => Math.floor(Date.now() / CH.slotMs);
+const chSlot = () => chRealSlot() + chBump;
+const chChance = u => Math.min(0.5, CH.tileChance + CH.tileUpStep * Math.max(0, Math.min(CH.tileUpCosts.length, (u && u.chest_up) || 0)));
 let chElig = { at: 0, rows: [] }, chSpawn = { slot: -1, list: [] };
 async function chEligible() {
     if (Date.now() - chElig.at > (chElig.rows.length ? 600000 : 30000)) {
@@ -636,16 +640,19 @@ async function chEligible() {
     }
     return chElig.rows;
 }
+const chTilesAt = (cand, chance) => cand.filter((x, i) => i === 0 || x[0] < chance).slice(0, CH.maxTiles).map(x => x[1]).sort((a, b) => a - b);
+let chExtra = [], chExtraSeq = 0;   // chests an admin placed by hand: { xid, id (level), type, tiles, n, until }
+const chExtras = () => { const now = Date.now(); chExtra = chExtra.filter(x => x.until > now); return chExtra; };
 async function chSpawns(slot = chSlot()) {
     if (chSpawn.slot === slot && chSpawn.list.length) return chSpawn.list;
     const rows = await chEligible();
     const picked = rows.map(r => ({ r, h: h32(slot + ":L:" + r.id) })).sort((a, b) => a.h - b.h).slice(0, CH.levels).map(x => x.r);
     const list = picked.map(r => {
         const type = h01(slot + ":T:" + r.id) < CH.premiumChance ? "p" : "n";
-        const cand = []; for (let i = 0; i < r.n; i++) { const sc = h01(slot + ":" + r.id + ":" + i); if (sc < CH.tileChance) cand.push([sc, i]); }
+        const cand = []; for (let i = 0; i < r.n; i++) { const sc = h01(slot + ":" + r.id + ":" + i); if (sc < 0.5) cand.push([sc, i]); }   // everybody sees the same tiles in the same order; a better "tile odds" upgrade just reaches further down this list
         if (!cand.length) cand.push([0, h32(slot + ":F:" + r.id) % r.n]);
-        const tiles = cand.sort((a, b) => a[0] - b[0]).slice(0, CH.maxTiles).map(x => x[1]).sort((a, b) => a - b);
-        return { id: r.id, type, tiles, n: r.n };
+        cand.sort((a, b) => a[0] - b[0]);
+        return { id: r.id, type, cand, tiles: chTilesAt(cand, CH.tileChance), n: r.n };
     });
     chSpawn = { slot, list };
     return list;
@@ -656,7 +663,7 @@ function chAnnounce(user, type, item, tier, pct) {
     chestFeed.push(ev); if (chestFeed.length > 30) chestFeed.shift();
     try { io.emit("chest_announce", ev); } catch (e) {}
 }
-setInterval(() => { pool.query("DELETE FROM chest_pickups WHERE slot < $1", [chSlot() - 20]).catch(() => {}); pool.query("DELETE FROM chest_log WHERE at < NOW() - INTERVAL '14 days'").catch(() => {}); }, 30 * 60 * 1000).unref();
+setInterval(() => { pool.query("DELETE FROM chest_pickups WHERE slot >= 0 AND slot < $1", [chSlot() - 20]).catch(() => {}); pool.query("DELETE FROM chest_log WHERE at < NOW() - INTERVAL '14 days'").catch(() => {}); }, 30 * 60 * 1000).unref();
 const chSellPrice = key => {
     const c = CH_ITEMS.find(x => chKey(x) === key); if (c) return c.sell;
     const x = XMAS_ITEMS.find(it => xmasKey(it) === key); if (x) return x.price ? Math.max(1, Math.round(x.price / 2)) : 20;
@@ -708,11 +715,12 @@ function publicUser(user, includeEmail = true) {
             bestScore: Number(user.best_score),
             totalNotesHit: Number(user.total_notes_hit),
             battleWins: user.battle_wins,
-            battleLosses: user.battle_losses
+            battleLosses: user.battle_losses,
+            chestsOpened: user.chest_opened || 0
         }
     };
     if (includeEmail) {
-        out.chests = { n: user.chest_n || 0, p: user.chest_p || 0, opened: user.chest_opened || 0 };
+        out.chests = { n: user.chest_n || 0, p: user.chest_p || 0, opened: user.chest_opened || 0, up: user.chest_up || 0 };
         out.potions = { luck: user.potions_luck || 0 }; out.luckUntil = Number(user.luck_until) || 0;
     }
     if (includeEmail) { out.warning = user.pending_warning || null; out.unlocked = cos.unlocked; }
@@ -1295,31 +1303,42 @@ app.post("/api/xmas/shop/buy", authenticate, rateLimit("shop", 60, 60 * 60 * 100
 // ---------------------------------------------------------------------------
 // ARCTIC CHEST routes
 // ---------------------------------------------------------------------------
-function chMe(u) { return { chestN: u.chest_n || 0, chestP: u.chest_p || 0, opened: u.chest_opened || 0, potions: u.potions_luck || 0, luckUntil: Number(u.luck_until) || 0, coins: u.coins || 0 }; }
+function chMe(u) { const up = Math.max(0, Math.min(CH.tileUpCosts.length, u.chest_up || 0)); return { chestUp: up, chestUpMax: CH.tileUpCosts.length, tileChance: Math.round(chChance(u) * 100), nextUpCost: up < CH.tileUpCosts.length ? CH.tileUpCosts[up] : 0, nextChance: up < CH.tileUpCosts.length ? Math.round(Math.min(0.5, CH.tileChance + CH.tileUpStep * (up + 1)) * 100) : 0, skipPrice: CH.skipPrice, chestN: u.chest_n || 0, chestP: u.chest_p || 0, opened: u.chest_opened || 0, potions: u.potions_luck || 0, luckUntil: Number(u.luck_until) || 0, coins: u.coins || 0 }; }
 app.get("/api/chest/state", async (req, res) => {
     try {
-        const uid = optionalUserId(req), list = await chSpawns(), slot = chSlot();
+        const uid = optionalUserId(req), base = await chSpawns(), slot = chSlot();
+        const extra = chExtras(), list = base.filter(x => !extra.some(e => e.id === x.id)).concat(extra.map(e => ({ id: e.id, type: e.type })));
         const since = Number(req.query.since) || 0;
-        const out = { success: true, now: Date.now(), slot, nextAt: (slot + 1) * CH.slotMs, spawns: list.map(x => ({ id: x.id, type: x.type })), feed: chestFeed.filter(e => e.id > since && Date.now() - e.t < 5 * 60 * 1000), feedSeq: chestFeedSeq };
+        const out = { success: true, now: Date.now(), slot, nextAt: (chRealSlot() + 1) * CH.slotMs, spawns: list.map(x => ({ id: x.id, type: x.type })), feed: chestFeed.filter(e => e.id > since && Date.now() - e.t < 5 * 60 * 1000), feedSeq: chestFeedSeq };
+        for (const [k, v] of chRain) if (v.until > Date.now() && (!out.rain || v.until > out.rain.until)) out.rain = { id: k, type: v.type, n: v.n, until: v.until };
         if (uid) { const u = await fetchUser(uid); if (u) out.me = chMe(u); }
         res.set("Cache-Control", "no-store"); res.json(out);
     } catch (e) { console.error("chest state", e.message); res.status(500).json({ success: false, message: "Could not load chests" }); }
 });
 app.get("/api/chest/level/:id", async (req, res) => {
     try {
-        const slot = chSlot(), hit = (await chSpawns()).find(x => x.id === req.params.id);
+        const slot = chSlot(), ex = chExtras().find(x => x.id === req.params.id);
         res.set("Cache-Control", "no-store");
-        res.json({ success: true, slot, now: Date.now(), nextAt: (slot + 1) * CH.slotMs, type: hit ? hit.type : null, tiles: hit ? hit.tiles : [], n: hit ? hit.n : 0 });
+        if (ex) return res.json({ success: true, slot: -ex.xid, now: Date.now(), nextAt: ex.until, type: ex.type, tiles: ex.tiles, n: ex.n, admin: true });
+        const hit = (await chSpawns()).find(x => x.id === req.params.id);
+        let tiles = hit ? hit.tiles : [];
+        const uid = optionalUserId(req);
+        if (hit && uid) { const u = await fetchUser(uid); if (u) tiles = chTilesAt(hit.cand, chChance(u)); }
+        res.json({ success: true, slot, now: Date.now(), nextAt: (chRealSlot() + 1) * CH.slotMs, type: hit ? hit.type : null, tiles, n: hit ? hit.n : 0 });
     } catch (e) { res.status(500).json({ success: false, message: "Could not load chests" }); }
 });
-app.post("/api/chest/pickup", authenticate, rateLimit("chestpick", 120, 60 * 60 * 1000), async (req, res) => {
+app.post("/api/chest/pickup", authenticate, rateLimit("chestpick", 3000, 60 * 60 * 1000), async (req, res) => {
     try {
         const slot = Number(req.body.slot), levelId = String(req.body.levelId || ""), tile = Number(req.body.tile), cur = chSlot();
-        if (!Number.isInteger(slot) || slot > cur || slot < cur - 3 || !Number.isInteger(tile)) return res.status(400).json({ success: false, message: "That chest is gone." });
-        const hit = (await chSpawns(slot)).find(x => x.id === levelId);
+        if (!Number.isInteger(slot) || slot > cur || !Number.isInteger(tile)) return res.status(400).json({ success: false, message: "That chest is gone." });
+        let hit;
+        if (slot < 0) { const ex = chExtras().find(x => x.xid === -slot && x.id === levelId); hit = ex ? { type: ex.type, tiles: ex.tiles } : null; }   // a chest an admin placed
+        else {
+            if (slot < cur - 3) return res.status(400).json({ success: false, message: "That chest is gone." });
+            const base = (await chSpawns(slot)).find(x => x.id === levelId);
+            if (base) { const u = await fetchUser(req.auth.userId); hit = { type: base.type, tiles: chTilesAt(base.cand, chChance(u)) }; }
+        }
         if (!hit || !hit.tiles.includes(tile)) return res.status(400).json({ success: false, message: "No chest there." });
-        const recent = await pool.query("SELECT COUNT(*)::int AS c FROM chest_pickups WHERE user_id = $1 AND at > NOW() - INTERVAL '1 hour'", [req.auth.userId]);
-        if (recent.rows[0].c >= CH.pickCapPerHour) return res.status(429).json({ success: false, message: "You found a lot of chests this hour - come back soon!" });
         const ins = await pool.query("INSERT INTO chest_pickups (user_id, slot, level_id, tile) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING tile", [req.auth.userId, slot, levelId, tile]);
         if (!ins.rows.length) return res.json({ success: true, already: true });
         const col = hit.type === "p" ? "chest_p" : "chest_n";
@@ -1364,6 +1383,75 @@ app.get("/api/chest/history", authenticate, async (req, res) => {
         const r = await pool.query("SELECT chest, tier, item, roll::float AS roll, need::float AS need, dupe, lucky, extract(epoch FROM at) * 1000 AS at FROM chest_log WHERE user_id = $1 ORDER BY id DESC LIMIT $2", [req.auth.userId, CH.history]);
         res.json({ success: true, rolls: r.rows.map(x => ({ chest: x.chest, tier: x.tier, tierName: CH_TIERS[x.tier], item: x.item, roll: x.roll, need: x.need, missedBy: x.need === null ? null : Math.max(0, x.roll - x.need), dupe: x.dupe, lucky: x.lucky, at: Number(x.at) })) });
     } catch (e) { res.status(500).json({ success: false, message: "Could not load your rolls" }); }
+});
+app.post("/api/chest/upgrade", authenticate, rateLimit("chestup", 60, 60 * 60 * 1000), async (req, res) => {
+    try {
+        const u0 = await fetchUser(req.auth.userId), up = (u0 && u0.chest_up) || 0;
+        if (up >= CH.tileUpCosts.length) return res.status(400).json({ success: false, message: "Tile odds are already maxed out." });
+        const cost = CH.tileUpCosts[up];
+        const r = await pool.query("UPDATE users SET coins = coins - $2, chest_up = chest_up + 1 WHERE id = $1 AND chest_up = $3 AND coins >= $2 RETURNING id", [req.auth.userId, cost, up]);
+        if (!r.rows.length) return res.status(400).json({ success: false, message: "Not enough coins (this upgrade costs " + cost + ")." });
+        const u = await fetchUser(req.auth.userId); res.json({ success: true, me: chMe(u), user: publicUser(u) });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not upgrade." }); }
+});
+app.post("/api/chest/skip", authenticate, rateLimit("chestskip", 60, 60 * 60 * 1000), async (req, res) => {
+    try {
+        const left = chLastSkip + CH.skipCooldownMs - Date.now();
+        if (left > 0) return res.status(429).json({ success: false, message: "Someone just skipped - try again in " + Math.ceil(left / 1000) + "s." });
+        const r = await pool.query("UPDATE users SET coins = coins - $2 WHERE id = $1 AND coins >= $2 RETURNING id", [req.auth.userId, CH.skipPrice]);
+        if (!r.rows.length) return res.status(400).json({ success: false, message: "Skipping costs " + CH.skipPrice + " coins." });
+        chLastSkip = Date.now(); chBump++;
+        pool.query("INSERT INTO app_meta (key, value) VALUES ('chest_bump', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", [String(chBump)]).catch(() => {});
+        const u = await fetchUser(req.auth.userId), who = u.username;
+        try { io.emit("chest_refresh", { by: who }); } catch (e) {}
+        res.json({ success: true, me: chMe(u), user: publicUser(u), by: who });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not skip." }); }
+});
+// ---- admin chest tools ----
+app.post("/api/admin/chest/give", requireAdmin, async (req, res) => {
+    try {
+        const name = String(req.body.username || "").trim(), type = req.body.type === "p" ? "p" : "n", amt = Math.max(-1000, Math.min(1000, Math.trunc(Number(req.body.amount) || 0))), col = type === "p" ? "chest_p" : "chest_n";
+        if (!name || !amt) return res.status(400).json({ success: false, message: "Pick a player and a number (negative takes chests away)." });
+        const r = await pool.query(`UPDATE users SET ${col} = GREATEST(0, ${col} + $2) WHERE LOWER(username) = LOWER($1) RETURNING username, chest_n, chest_p`, [name, amt]);
+        if (!r.rows.length) return res.status(404).json({ success: false, message: "No player called " + name + "." });
+        res.json({ success: true, username: r.rows[0].username, chestN: r.rows[0].chest_n, chestP: r.rows[0].chest_p });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not change chests." }); }
+});
+app.post("/api/admin/chest/spawn", requireAdmin, async (req, res) => {
+    try {
+        let id = String(req.body.levelId || "").trim();
+        if (!isUuid(id)) { const q = String(req.body.name || "").trim(); const r = q ? await pool.query("SELECT id::text AS id FROM levels WHERE LOWER(name) LIKE LOWER($1) ORDER BY plays DESC LIMIT 1", ["%" + q.replace(/[\\%_]/g, m => "\\" + m) + "%"]) : { rows: [] }; if (!r.rows.length) return res.status(404).json({ success: false, message: "No level found." }); id = r.rows[0].id; }
+        const lv = await pool.query("SELECT name, CASE WHEN jsonb_typeof(level_data) = 'array' THEN jsonb_array_length(level_data) ELSE 0 END AS n FROM levels WHERE id = $1", [id]);
+        if (!lv.rows.length || !lv.rows[0].n) return res.status(404).json({ success: false, message: "That level has no tiles." });
+        const n = Number(lv.rows[0].n), type = req.body.type === "p" ? "p" : "n", want = Math.max(1, Math.min(CH.maxTiles, Math.floor(Number(req.body.count) || 5))), mins = Math.max(1, Math.min(30, Math.floor(Number(req.body.minutes) || 10)));
+        const set = new Set(); while (set.size < Math.min(want, n)) set.add(crypto.randomInt(0, n));
+        chExtra = chExtras().filter(x => x.id !== id);
+        const ex = { xid: ++chExtraSeq + Math.floor(Date.now() / 1000), id, type, tiles: [...set].sort((a, b) => a - b), n, until: Date.now() + mins * 60000 };
+        chExtra.push(ex);
+        try { io.emit("chest_refresh", { by: "an admin" }); } catch (e) {}
+        res.json({ success: true, level: lv.rows[0].name, type, tiles: ex.tiles.length, minutes: mins });
+    } catch (e) { console.error("chest spawn", e.message); res.status(500).json({ success: false, message: "Could not place chests." }); }
+});
+const chRain = new Map();   // id -> { type, n, until, got: Set("userId:index") }
+app.post("/api/admin/chest/rain", requireAdmin, async (req, res) => {
+    try {
+        const type = req.body.type === "p" ? "p" : "n", n = Math.max(1, Math.min(30, Math.floor(Number(req.body.count) || 10))), id = String(Date.now());
+        for (const [k, v] of chRain) if (v.until < Date.now()) chRain.delete(k);
+        chRain.set(id, { type, n, until: Date.now() + 100000, got: new Set() });
+        res.json({ success: true, id, type, n, online: io.engine ? io.engine.clientsCount : 0 });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not start the rain." }); }
+});
+app.post("/api/chest/rain/claim", authenticate, rateLimit("chestrain", 600, 60 * 60 * 1000), async (req, res) => {
+    try {
+        const ev = chRain.get(String(req.body.id || "")), i = Math.floor(Number(req.body.i));
+        if (!ev || ev.until < Date.now() || !(i >= 0 && i < ev.n)) return res.status(400).json({ success: false, message: "Too late - that chest is gone." });
+        const k = req.auth.userId + ":" + i;
+        if (ev.got.has(k)) return res.json({ success: true, already: true });
+        ev.got.add(k);
+        const col = ev.type === "p" ? "chest_p" : "chest_n";
+        const r = await pool.query(`UPDATE users SET ${col} = ${col} + 1 WHERE id = $1 RETURNING chest_n, chest_p`, [req.auth.userId]);
+        res.json({ success: true, type: ev.type, name: CH_NAMES[ev.type], chestN: r.rows[0].chest_n, chestP: r.rows[0].chest_p });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not catch it." }); }
 });
 app.post("/api/potion/buy", authenticate, rateLimit("potionbuy", 60, 60 * 60 * 1000), async (req, res) => {
     try {
@@ -4529,6 +4617,7 @@ async function startServer() {
         catch (error) { console.error("Database initialization failed (attempt " + attempt + "):", error && error.message); await new Promise(r => setTimeout(r, Math.min(30000, 2000 * attempt))); }
     }
     try { await bwLoad(); } catch (e) { console.warn("bwLoad", e.message); }
+    try { const r = await pool.query("SELECT value FROM app_meta WHERE key = 'chest_bump'"); if (r.rows.length) chBump = Math.max(0, parseInt(r.rows[0].value, 10) || 0); } catch (e) {}
     try { await seedOfficialLevels(); } catch (e) { console.warn("seedOfficialLevels", e.message); }
     try { await seedThanksgivingLevels(); } catch (e) { console.warn("seedThanksgivingLevels", e.message); }
     console.log("PostgreSQL database initialized; Socket.IO battle server ready");
