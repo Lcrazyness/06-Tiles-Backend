@@ -353,6 +353,8 @@ async function initializeDatabase() {
     await pool.query("CREATE TABLE IF NOT EXISTS chest_pickups (user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, slot BIGINT NOT NULL, level_id TEXT NOT NULL, tile INTEGER NOT NULL, at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (user_id, slot, level_id, tile))");
     await pool.query("CREATE TABLE IF NOT EXISTS chest_log (id BIGSERIAL PRIMARY KEY, user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, at TIMESTAMPTZ NOT NULL DEFAULT NOW(), chest TEXT NOT NULL, tier INTEGER NOT NULL, item TEXT NOT NULL, roll NUMERIC(8,4) NOT NULL, need NUMERIC(8,4), dupe BOOLEAN NOT NULL DEFAULT FALSE, lucky BOOLEAN NOT NULL DEFAULT FALSE)");
     await pool.query("CREATE INDEX IF NOT EXISTS chest_log_user ON chest_log (user_id, id DESC)");
+    await pool.query("CREATE TABLE IF NOT EXISTS token_log (id BIGSERIAL PRIMARY KEY, sender UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, target UUID, kind TEXT NOT NULL, at TIMESTAMPTZ NOT NULL DEFAULT NOW())");
+    await pool.query("CREATE INDEX IF NOT EXISTS token_log_sender ON token_log (sender, at DESC)");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS ranked_wins INTEGER NOT NULL DEFAULT 0");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS ranked_losses INTEGER NOT NULL DEFAULT 0");
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS cosmetics JSONB NOT NULL DEFAULT '{}'::jsonb");
@@ -594,7 +596,7 @@ COSMETICS.frame.yuletide = u => ownsXmas(u, "frame", "yuletide");
 // Every 3 minutes (a "slot") the server picks a few levels that carry chests; chest tiles are chosen by a seeded hash so
 // every player sees the same ones without anything being stored. Tiles are numbered in the order the game plays them.
 const CH = { slotMs: 180000, levels: 3, tileChance: 0.20, maxTiles: 20, minTiles: 20, premiumChance: 0.20, skipPrice: 50, skipCooldownMs: 8000, tileUpCosts: [40, 80, 150, 250, 400, 600], tileUpStep: 0.05, luckMs: 15 * 60 * 1000, luckBoost: 1.25, potionPrice: 15, dupeRefund: 1, history: 25 };
-const CH_TIERS = ["Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Celestial", "Admin"];
+const CH_TIERS = ["Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Celestial", "06-Token"];
 const CH_ITEMS = [
     { tier: 0, kind: "tile", id: "glacier", name: "Glacier Tiles", sell: 2 },
     { tier: 1, kind: "fx", id: "icicle", name: "Icicle Spark", sell: 5 },
@@ -603,7 +605,7 @@ const CH_ITEMS = [
     { tier: 4, kind: "buddy", id: "penguin", name: "Penguin 🐧", sell: 70 },
     { tier: 5, kind: "win", id: "auroraburst", name: "Aurora Burst", sell: 150 },
     { tier: 6, kind: "frame", id: "cryocore", name: "Cryo Core (animated)", sell: 350 },
-    { tier: 7, kind: "pack", id: "admin", name: "Admin Pack (animated)", sell: 0 }
+    { tier: 7, kind: "pack", id: "admin", name: "06-Token Pack (animated)", sell: 0 }
 ];
 const CH_ADMIN_PARTS = [["death", "banhammer"], ["win", "unban"], ["tile", "adminglow"], ["frame", "adminhalo"], ["buddy", "adminchest"], ["theme", "adminnight"]];
 // odds in parts-per-million for tiers 1..7 (tier 0 = whatever is left, so each chest adds up to exactly 100%)
@@ -663,7 +665,7 @@ function chAnnounce(user, type, item, tier, pct) {
     chestFeed.push(ev); if (chestFeed.length > 30) chestFeed.shift();
     try { io.emit("chest_announce", ev); } catch (e) {}
 }
-setInterval(() => { pool.query("DELETE FROM chest_pickups WHERE slot >= 0 AND slot < $1", [chSlot() - 20]).catch(() => {}); pool.query("DELETE FROM chest_log WHERE at < NOW() - INTERVAL '14 days'").catch(() => {}); }, 30 * 60 * 1000).unref();
+setInterval(() => { pool.query("DELETE FROM token_log WHERE at < NOW() - INTERVAL '3 days'").catch(() => {}); pool.query("DELETE FROM chest_pickups WHERE slot >= 0 AND slot < $1", [chSlot() - 20]).catch(() => {}); pool.query("DELETE FROM chest_log WHERE at < NOW() - INTERVAL '14 days'").catch(() => {}); }, 30 * 60 * 1000).unref();
 const chSellPrice = key => {
     const c = CH_ITEMS.find(x => chKey(x) === key); if (c) return c.sell;
     const x = XMAS_ITEMS.find(it => xmasKey(it) === key); if (x) return x.price ? Math.max(1, Math.round(x.price / 2)) : 20;
@@ -1383,6 +1385,65 @@ app.get("/api/chest/history", authenticate, async (req, res) => {
         const r = await pool.query("SELECT chest, tier, item, roll::float AS roll, need::float AS need, dupe, lucky, extract(epoch FROM at) * 1000 AS at FROM chest_log WHERE user_id = $1 ORDER BY id DESC LIMIT $2", [req.auth.userId, CH.history]);
         res.json({ success: true, rolls: r.rows.map(x => ({ chest: x.chest, tier: x.tier, tierName: CH_TIERS[x.tier], item: x.item, roll: x.roll, need: x.need, missedBy: x.need === null ? null : Math.max(0, x.roll - x.need), dupe: x.dupe, lucky: x.lucky, at: Number(x.at) })) });
     } catch (e) { res.status(500).json({ success: false, message: "Could not load your rolls" }); }
+});
+// ---- 06-Token (the Admin Pack toolkit): play effects on other players' screens and send short messages. NEVER touches stats, coins, chests or the game itself. ----
+const TOKEN = { everyone: 15, perPlayer: 10, fx: ["banhammer", "unban", "avalanche", "shatter", "snowpoof", "ashes", "baubles", "fireworks", "giftburst", "snowstorm", "lightshow", "auroraburst"] };   // per 24 hours
+async function tokenGate(req, res, next) {
+    try {
+        const u = await fetchUser(req.auth.userId);
+        if (!u || (!isAdminRow(u) && !ownsXmas(u, "pack", "admin"))) return res.status(403).json({ success: false, message: "You need the 06-Token Pack." });
+        req.tokenUser = u; req.tokenUnlimited = isAdminRow(u); next();
+    } catch (e) { res.status(500).json({ success: false, message: "Could not check your 06-Token Pack." }); }
+}
+async function tokenUsed(sender, target) {
+    const day = "at > NOW() - INTERVAL '24 hours'";
+    const every = Number((await pool.query(`SELECT COUNT(*)::int AS n FROM token_log WHERE sender = $1 AND target IS NULL AND ${day}`, [sender])).rows[0].n);
+    const per = target ? Number((await pool.query(`SELECT COUNT(*)::int AS n FROM token_log WHERE sender = $1 AND target = $2 AND ${day}`, [sender, target])).rows[0].n) : 0;
+    return { every, per };
+}
+const tokenOnline = exceptId => { const seen = new Map(); for (const s of lobby.values()) if (s.data && s.data.userId && s.data.userId !== exceptId && s.data.name) seen.set(s.data.userId, s.data.name); return [...seen.values()].sort((a, b) => a.localeCompare(b)).slice(0, 300); };
+app.get("/api/token/online", authenticate, tokenGate, async (req, res) => {
+    try {
+        const used = await tokenUsed(req.auth.userId, null);
+        res.json({ success: true, players: tokenOnline(req.auth.userId), everyoneLeft: req.tokenUnlimited ? null : Math.max(0, TOKEN.everyone - used.every), everyoneMax: TOKEN.everyone, perPlayerMax: TOKEN.perPlayer, fx: TOKEN.fx, unlimited: req.tokenUnlimited });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not load 06-Token." }); }
+});
+async function tokenTarget(req, res) {
+    const name = String(req.body.username || "").trim();
+    const r = await pool.query("SELECT id, username FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1", [name]);
+    if (!r.rows.length) { res.status(404).json({ success: false, message: "No player called " + name + "." }); return null; }
+    const t = r.rows[0], socks = socketsOf(t.id);
+    if (!socks.length) { res.status(400).json({ success: false, message: t.username + " isn't online right now." }); return null; }
+    if (!req.tokenUnlimited) { const used = await tokenUsed(req.auth.userId, t.id); if (used.per >= TOKEN.perPlayer) { res.status(429).json({ success: false, message: "You already used all " + TOKEN.perPlayer + " 06-Token actions on " + t.username + " today." }); return null; } t.left = TOKEN.perPlayer - used.per - 1; }
+    t.socks = socks; return t;
+}
+app.post("/api/token/fx", authenticate, tokenGate, rateLimit("tokenact", 200, 60 * 60 * 1000), async (req, res) => {
+    try {
+        const id = String(req.body.id || ""); if (!TOKEN.fx.includes(id)) return res.status(400).json({ success: false, message: "Unknown effect." });
+        const t = await tokenTarget(req, res); if (!t) return;
+        await pool.query("INSERT INTO token_log (sender, target, kind) VALUES ($1, $2, 'fx')", [req.auth.userId, t.id]);
+        t.socks.forEach(sk => sk.emit("token_fx", { from: req.tokenUser.username, id, kind: id === "banhammer" || id === "avalanche" || id === "shatter" || id === "ashes" || id === "snowpoof" ? "death" : "win" }));
+        res.json({ success: true, player: t.username, left: req.tokenUnlimited ? null : t.left });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not play that." }); }
+});
+app.post("/api/token/say", authenticate, tokenGate, rateLimit("tokenact", 200, 60 * 60 * 1000), async (req, res) => {
+    try {
+        if (await isMuted(req.auth.userId)) return res.status(403).json({ success: false, message: "You are muted." });
+        const message = String(req.body.message || "").replace(/[\u0000-\u001f\u007f<>]/g, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+        if (!message) return res.status(400).json({ success: false, message: "Write a short message first." });
+        const from = req.tokenUser.username;
+        if (String(req.body.username || "").trim()) {
+            const t = await tokenTarget(req, res); if (!t) return;
+            await pool.query("INSERT INTO token_log (sender, target, kind) VALUES ($1, $2, 'say')", [req.auth.userId, t.id]);
+            t.socks.forEach(sk => sk.emit("token_say", { from, message, to: t.username }));
+            return res.json({ success: true, player: t.username, left: req.tokenUnlimited ? null : t.left });
+        }
+        let left = null;
+        if (!req.tokenUnlimited) { const used = await tokenUsed(req.auth.userId, null); if (used.every >= TOKEN.everyone) return res.status(429).json({ success: false, message: "You used all " + TOKEN.everyone + " announcements for today." }); left = TOKEN.everyone - used.every - 1; }
+        await pool.query("INSERT INTO token_log (sender, target, kind) VALUES ($1, NULL, 'say')", [req.auth.userId]);
+        io.emit("token_say", { from, message });
+        res.json({ success: true, left });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not send that." }); }
 });
 app.post("/api/chest/upgrade", authenticate, rateLimit("chestup", 60, 60 * 60 * 1000), async (req, res) => {
     try {
