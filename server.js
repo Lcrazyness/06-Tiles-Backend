@@ -1479,6 +1479,14 @@ app.post("/api/admin/chest/give", requireAdmin, async (req, res) => {
         res.json({ success: true, username: r.rows[0].username, chestN: r.rows[0].chest_n, chestP: r.rows[0].chest_p });
     } catch (e) { res.status(500).json({ success: false, message: "Could not change chests." }); }
 });
+app.post("/api/admin/chest/revoke-token", requireAdmin, async (req, res) => {
+    try {
+        const name = String(req.body.username || "").trim();
+        const r = await pool.query("UPDATE users SET xmas_items = array_remove(xmas_items, 'pack:admin') WHERE LOWER(username) = LOWER($1) RETURNING username, ('pack:admin' = ANY(xmas_items)) AS still", [name]);
+        if (!r.rows.length) return res.status(404).json({ success: false, message: "No player called " + name + "." });
+        res.json({ success: true, username: r.rows[0].username });
+    } catch (e) { res.status(500).json({ success: false, message: "Could not remove it." }); }
+});
 app.post("/api/admin/chest/spawn", requireAdmin, async (req, res) => {
     try {
         let id = String(req.body.levelId || "").trim();
