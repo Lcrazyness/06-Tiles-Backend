@@ -595,7 +595,7 @@ COSMETICS.frame.yuletide = u => ownsXmas(u, "frame", "yuletide");
 // ===================== ARCTIC CHESTS =====================
 // Every 3 minutes (a "slot") the server picks a few levels that carry chests; chest tiles are chosen by a seeded hash so
 // every player sees the same ones without anything being stored. Tiles are numbered in the order the game plays them.
-const CH = { slotMs: 180000, levels: 3, tileChance: 0.20, maxTiles: 10, minTiles: 20, premiumChance: 0.20, skipPrice: 50, skipCooldownMs: 8000, tileUpCosts: [40, 80, 150, 250, 400, 600], tileUpStep: 0.05, luckMs: 15 * 60 * 1000, luckBoost: 1.25, potionPrice: 15, dupeRefund: 1, history: 25 };
+const CH = { slotMs: 180000, levels: 3, tileChance: 0.20, maxTiles: 100, minTiles: 20, premiumChance: 0.20, skipPrice: 50, skipCooldownMs: 8000, tileUpCosts: [40, 80, 150, 250, 400, 600], tileUpStep: 0.05, luckMs: 15 * 60 * 1000, luckBoost: 1.25, potionPrice: 15, dupeRefund: 1, history: 25 };
 const CH_TIERS = ["Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Celestial", "06-Token"];
 const CH_ITEMS = [
     { tier: 0, kind: "tile", id: "glacier", name: "Glacier Tiles", sell: 2 },
@@ -651,10 +651,10 @@ async function chSpawns(slot = chSlot()) {
     const picked = rows.map(r => ({ r, h: h32(slot + ":L:" + r.id) })).sort((a, b) => a.h - b.h).slice(0, CH.levels).map(x => x.r);
     const list = picked.map(r => {
         const type = h01(slot + ":T:" + r.id) < CH.premiumChance ? "p" : "n";
-        // up to 10 "chest spots" per level (the same for everybody); each spot holds a chest with the tile chance (20%, up to 50% with upgrades), and there is always at least 1
-        const spots = []; for (let i = 0; i < r.n; i++) spots.push([h01(slot + ":" + r.id + ":" + i), i]);
-        spots.sort((x, y) => x[0] - y[0]);
-        const cand = spots.slice(0, CH.maxTiles).map(x => [h01(slot + ":B:" + r.id + ":" + x[1]), x[1]]).sort((x, y) => x[0] - y[0]);
+        // no limit per level: every tile rolls its own chance (20%, up to 50% with upgrades); everybody sees the same tiles in the same order, and there is always at least 1
+        const cand = []; for (let i = 0; i < r.n; i++) { const sc = h01(slot + ":" + r.id + ":" + i); if (sc < 0.5) cand.push([sc, i]); }
+        if (!cand.length) cand.push([0, h32(slot + ":F:" + r.id) % r.n]);
+        cand.sort((x, y) => x[0] - y[0]);
         return { id: r.id, type, cand, tiles: chTilesAt(cand, CH.tileChance), n: r.n };
     });
     chSpawn = { slot, list };
