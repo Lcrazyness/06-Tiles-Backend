@@ -1392,8 +1392,8 @@ const TOKEN = { everyone: 15, perPlayer: 10, fx: ["banhammer", "unban", "avalanc
 async function tokenGate(req, res, next) {
     try {
         const u = await fetchUser(req.auth.userId);
-        if (!u || (!isAdminRow(u) && !ownsXmas(u, "pack", "admin"))) return res.status(403).json({ success: false, message: "You need the 06-Token Pack." });
-        req.tokenUser = u; req.tokenUnlimited = isAdminRow(u); next();
+        if (!u || !ownsXmas(u, "pack", "admin")) return res.status(403).json({ success: false, message: "You need the 06-Token Pack." });
+        req.tokenUser = u; req.tokenUnlimited = false; next();
     } catch (e) { res.status(500).json({ success: false, message: "Could not check your 06-Token Pack." }); }
 }
 async function tokenUsed(sender, target) {
