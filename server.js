@@ -595,7 +595,7 @@ COSMETICS.frame.yuletide = u => ownsXmas(u, "frame", "yuletide");
 // ===================== ARCTIC CHESTS =====================
 // Every 3 minutes (a "slot") the server picks a few levels that carry chests; chest tiles are chosen by a seeded hash so
 // every player sees the same ones without anything being stored. Tiles are numbered in the order the game plays them.
-const CH = { slotMs: 180000, levels: 3, tileChance: 0.20, maxTiles: 20, minTiles: 20, premiumChance: 0.20, skipPrice: 50, skipCooldownMs: 8000, tileUpCosts: [40, 80, 150, 250, 400, 600], tileUpStep: 0.05, luckMs: 15 * 60 * 1000, luckBoost: 1.25, potionPrice: 15, dupeRefund: 1, history: 25 };
+const CH = { slotMs: 180000, levels: 3, tileChance: 0.20, maxTiles: 10, minTiles: 20, premiumChance: 0.20, skipPrice: 50, skipCooldownMs: 8000, tileUpCosts: [40, 80, 150, 250, 400, 600], tileUpStep: 0.05, luckMs: 15 * 60 * 1000, luckBoost: 1.25, potionPrice: 15, dupeRefund: 1, history: 25 };
 const CH_TIERS = ["Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Celestial", "06-Token"];
 const CH_ITEMS = [
     { tier: 0, kind: "tile", id: "glacier", name: "Glacier Tiles", sell: 2 },
@@ -609,7 +609,7 @@ const CH_ITEMS = [
 ];
 const CH_ADMIN_PARTS = [["death", "banhammer"], ["win", "unban"], ["tile", "adminglow"], ["frame", "adminhalo"], ["buddy", "adminchest"], ["theme", "adminnight"]];
 // odds in parts-per-million for tiers 1..7 (tier 0 = whatever is left, so each chest adds up to exactly 100%)
-const CH_PPM = { n: [0, 200000, 100000, 50000, 20000, 10000, 5000, 500], p: [0, 230000, 140000, 90000, 30000, 20000, 9000, 1000] };
+const CH_PPM = { n: [0, 200000, 100000, 50000, 20000, 10000, 5000, 300], p: [0, 230000, 140000, 90000, 30000, 20000, 9000, 800] };
 const CH_NAMES = { n: "Arctic Chest", p: "Premium Arctic Chest" };
 for (const it of CH_ITEMS) if (it.kind !== "pack") (COSMETICS[it.kind] = COSMETICS[it.kind] || { default: () => true })[it.id] = u => ownsXmas(u, it.kind, it.id);
 for (const [k, id] of CH_ADMIN_PARTS) (COSMETICS[k] = COSMETICS[k] || { default: () => true })[id] = u => ownsXmas(u, "pack", "admin");
@@ -642,7 +642,7 @@ async function chEligible() {
     }
     return chElig.rows;
 }
-const chTilesAt = (cand, chance) => cand.filter((x, i) => i === 0 || x[0] < chance).slice(0, CH.maxTiles).map(x => x[1]).sort((a, b) => a - b);
+const chTilesAt = (cand, chance) => cand.filter((x, i) => i === 0 || x[0] < chance).map(x => x[1]).sort((a, b) => a - b);
 let chExtra = [], chExtraSeq = 0;   // chests an admin placed by hand: { xid, id (level), type, tiles, n, until }
 const chExtras = () => { const now = Date.now(); chExtra = chExtra.filter(x => x.until > now); return chExtra; };
 async function chSpawns(slot = chSlot()) {
@@ -651,9 +651,10 @@ async function chSpawns(slot = chSlot()) {
     const picked = rows.map(r => ({ r, h: h32(slot + ":L:" + r.id) })).sort((a, b) => a.h - b.h).slice(0, CH.levels).map(x => x.r);
     const list = picked.map(r => {
         const type = h01(slot + ":T:" + r.id) < CH.premiumChance ? "p" : "n";
-        const cand = []; for (let i = 0; i < r.n; i++) { const sc = h01(slot + ":" + r.id + ":" + i); if (sc < 0.5) cand.push([sc, i]); }   // everybody sees the same tiles in the same order; a better "tile odds" upgrade just reaches further down this list
-        if (!cand.length) cand.push([0, h32(slot + ":F:" + r.id) % r.n]);
-        cand.sort((a, b) => a[0] - b[0]);
+        // up to 10 "chest spots" per level (the same for everybody); each spot holds a chest with the tile chance (20%, up to 50% with upgrades), and there is always at least 1
+        const spots = []; for (let i = 0; i < r.n; i++) spots.push([h01(slot + ":" + r.id + ":" + i), i]);
+        spots.sort((x, y) => x[0] - y[0]);
+        const cand = spots.slice(0, CH.maxTiles).map(x => [h01(slot + ":B:" + r.id + ":" + x[1]), x[1]]).sort((x, y) => x[0] - y[0]);
         return { id: r.id, type, cand, tiles: chTilesAt(cand, CH.tileChance), n: r.n };
     });
     chSpawn = { slot, list };
@@ -4680,7 +4681,17 @@ async function startServer() {
     try { await bwLoad(); } catch (e) { console.warn("bwLoad", e.message); }
     try { const r = await pool.query("SELECT value FROM app_meta WHERE key = 'chest_bump'"); if (r.rows.length) chBump = Math.max(0, parseInt(r.rows[0].value, 10) || 0); } catch (e) {}
     try { await seedOfficialLevels(); } catch (e) { console.warn("seedOfficialLevels", e.message); }
-    try { await seedThanksgivingLevels(); } catch (e) { console.warn("seedThanksgivingLevels", e.message); }
+    // The Thanksgiving event is over: its levels are never created again and any that exist are deleted (plays/records/comments of those levels go with them).
+    try { const d = await pool.query("DELETE FROM levels WHERE meta->'tags' @> '[\"thanksgiving\"]'::jsonb"); if (d.rowCount) console.log("Removed " + d.rowCount + " Thanksgiving level(s)"); } catch (e) { console.warn("remove thanksgiving levels", e.message); }
+    // One time only: take the 06-Token Pack away from every player (admins keep their admin tools). Pulling it from a chest later works normally.
+    try {
+        const done = await pool.query("SELECT 1 FROM app_meta WHERE key = 'token_pack_reset_1'");
+        if (!done.rows.length) {
+            const r = await pool.query("UPDATE users SET xmas_items = array_remove(xmas_items, 'pack:admin') WHERE 'pack:admin' = ANY(xmas_items)");
+            await pool.query("INSERT INTO app_meta (key, value) VALUES ('token_pack_reset_1', $1) ON CONFLICT (key) DO NOTHING", [String(Date.now())]);
+            console.log("06-Token Pack removed from " + r.rowCount + " player(s)");
+        }
+    } catch (e) { console.warn("token pack reset", e.message); }
     console.log("PostgreSQL database initialized; Socket.IO battle server ready");
 }
 
