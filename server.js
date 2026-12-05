@@ -595,7 +595,7 @@ COSMETICS.frame.yuletide = u => ownsXmas(u, "frame", "yuletide");
 // ===================== ARCTIC CHESTS =====================
 // Every 3 minutes (a "slot") the server picks a few levels that carry chests; chest tiles are chosen by a seeded hash so
 // every player sees the same ones without anything being stored. Tiles are numbered in the order the game plays them.
-const CH = { slotMs: 180000, levels: 3, tileChance: 0.20, maxTiles: 100, minTiles: 20, premiumChance: 0.20, skipPrice: 50, skipCooldownMs: 8000, tileUpCosts: [40, 80, 150, 250, 400, 600], tileUpStep: 0.05, luckMs: 15 * 60 * 1000, luckBoost: 1.25, potionPrice: 15, dupeRefund: 1, history: 25 };
+const CH = { slotMs: 180000, levels: 3, tileChance: 0.20, maxTiles: 100, cap: 50, minTiles: 20, premiumChance: 0.20, skipPrice: 50, skipCooldownMs: 8000, tileUpCosts: [40, 80, 150, 250, 400, 600], tileUpStep: 0.05, luckMs: 15 * 60 * 1000, luckBoost: 1.25, potionPrice: 15, dupeRefund: 1, history: 25 };
 const CH_TIERS = ["Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Celestial", "06-Token"];
 const CH_ITEMS = [
     { tier: 0, kind: "tile", id: "glacier", name: "Glacier Tiles", sell: 2 },
@@ -1306,7 +1306,7 @@ app.post("/api/xmas/shop/buy", authenticate, rateLimit("shop", 60, 60 * 60 * 100
 // ---------------------------------------------------------------------------
 // ARCTIC CHEST routes
 // ---------------------------------------------------------------------------
-function chMe(u) { const up = Math.max(0, Math.min(CH.tileUpCosts.length, u.chest_up || 0)); return { chestUp: up, chestUpMax: CH.tileUpCosts.length, tileChance: Math.round(chChance(u) * 100), nextUpCost: up < CH.tileUpCosts.length ? CH.tileUpCosts[up] : 0, nextChance: up < CH.tileUpCosts.length ? Math.round(Math.min(0.5, CH.tileChance + CH.tileUpStep * (up + 1)) * 100) : 0, skipPrice: CH.skipPrice, chestN: u.chest_n || 0, chestP: u.chest_p || 0, opened: u.chest_opened || 0, potions: u.potions_luck || 0, luckUntil: Number(u.luck_until) || 0, coins: u.coins || 0 }; }
+function chMe(u) { const up = Math.max(0, Math.min(CH.tileUpCosts.length, u.chest_up || 0)); return { chestUp: up, chestUpMax: CH.tileUpCosts.length, tileChance: Math.round(chChance(u) * 100), nextUpCost: up < CH.tileUpCosts.length ? CH.tileUpCosts[up] : 0, nextChance: up < CH.tileUpCosts.length ? Math.round(Math.min(0.5, CH.tileChance + CH.tileUpStep * (up + 1)) * 100) : 0, skipPrice: CH.skipPrice, cap: CH.cap, chestN: u.chest_n || 0, chestP: u.chest_p || 0, opened: u.chest_opened || 0, potions: u.potions_luck || 0, luckUntil: Number(u.luck_until) || 0, coins: u.coins || 0 }; }
 app.get("/api/chest/state", async (req, res) => {
     try {
         const uid = optionalUserId(req), base = await chSpawns(), slot = chSlot();
@@ -1345,8 +1345,13 @@ app.post("/api/chest/pickup", authenticate, rateLimit("chestpick", 3000, 60 * 60
         const ins = await pool.query("INSERT INTO chest_pickups (user_id, slot, level_id, tile) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING tile", [req.auth.userId, slot, levelId, tile]);
         if (!ins.rows.length) return res.json({ success: true, already: true });
         const col = hit.type === "p" ? "chest_p" : "chest_n";
-        const r = await pool.query(`UPDATE users SET ${col} = ${col} + 1 WHERE id = $1 RETURNING chest_n, chest_p`, [req.auth.userId]);
-        res.json({ success: true, type: hit.type, name: CH_NAMES[hit.type], chestN: r.rows[0].chest_n, chestP: r.rows[0].chest_p });
+        const r = await pool.query(`UPDATE users SET ${col} = ${col} + 1 WHERE id = $1 AND ${col} < $2 RETURNING chest_n, chest_p`, [req.auth.userId, CH.cap]);
+        if (!r.rows.length) {   // storage is full: nothing is collected, and the chest stays available for later
+            await pool.query("DELETE FROM chest_pickups WHERE user_id = $1 AND slot = $2 AND level_id = $3 AND tile = $4", [req.auth.userId, slot, levelId, tile]).catch(() => {});
+            return res.json({ success: true, full: true, type: hit.type, name: CH_NAMES[hit.type], cap: CH.cap });
+        }
+        const cnt = hit.type === "p" ? r.rows[0].chest_p : r.rows[0].chest_n;
+        res.json({ success: true, type: hit.type, name: CH_NAMES[hit.type], chestN: r.rows[0].chest_n, chestP: r.rows[0].chest_p, nowFull: cnt >= CH.cap, cap: CH.cap });
     } catch (e) { console.error("chest pickup", e.message); res.status(500).json({ success: false, message: "Could not pick up the chest" }); }
 });
 app.get("/api/chest/odds", (req, res) => {
@@ -1474,7 +1479,7 @@ app.post("/api/admin/chest/give", requireAdmin, async (req, res) => {
     try {
         const name = String(req.body.username || "").trim(), type = req.body.type === "p" ? "p" : "n", amt = Math.max(-1000, Math.min(1000, Math.trunc(Number(req.body.amount) || 0))), col = type === "p" ? "chest_p" : "chest_n";
         if (!name || !amt) return res.status(400).json({ success: false, message: "Pick a player and a number (negative takes chests away)." });
-        const r = await pool.query(`UPDATE users SET ${col} = GREATEST(0, ${col} + $2) WHERE LOWER(username) = LOWER($1) RETURNING username, chest_n, chest_p`, [name, amt]);
+        const r = await pool.query(`UPDATE users SET ${col} = LEAST(${CH.cap}, GREATEST(0, ${col} + $2)) WHERE LOWER(username) = LOWER($1) RETURNING username, chest_n, chest_p`, [name, amt]);
         if (!r.rows.length) return res.status(404).json({ success: false, message: "No player called " + name + "." });
         res.json({ success: true, username: r.rows[0].username, chestN: r.rows[0].chest_n, chestP: r.rows[0].chest_p });
     } catch (e) { res.status(500).json({ success: false, message: "Could not change chests." }); }
@@ -1517,10 +1522,12 @@ app.post("/api/chest/rain/claim", authenticate, rateLimit("chestrain", 600, 60 *
         if (!ev || ev.until < Date.now() || !(i >= 0 && i < ev.n)) return res.status(400).json({ success: false, message: "Too late - that chest is gone." });
         const k = req.auth.userId + ":" + i;
         if (ev.got.has(k)) return res.json({ success: true, already: true });
-        ev.got.add(k);
         const col = ev.type === "p" ? "chest_p" : "chest_n";
-        const r = await pool.query(`UPDATE users SET ${col} = ${col} + 1 WHERE id = $1 RETURNING chest_n, chest_p`, [req.auth.userId]);
-        res.json({ success: true, type: ev.type, name: CH_NAMES[ev.type], chestN: r.rows[0].chest_n, chestP: r.rows[0].chest_p });
+        const r = await pool.query(`UPDATE users SET ${col} = ${col} + 1 WHERE id = $1 AND ${col} < $2 RETURNING chest_n, chest_p`, [req.auth.userId, CH.cap]);
+        if (!r.rows.length) return res.json({ success: true, full: true, type: ev.type, name: CH_NAMES[ev.type], cap: CH.cap });
+        ev.got.add(k);
+        const cnt = ev.type === "p" ? r.rows[0].chest_p : r.rows[0].chest_n;
+        res.json({ success: true, type: ev.type, name: CH_NAMES[ev.type], chestN: r.rows[0].chest_n, chestP: r.rows[0].chest_p, nowFull: cnt >= CH.cap, cap: CH.cap });
     } catch (e) { res.status(500).json({ success: false, message: "Could not catch it." }); }
 });
 app.post("/api/potion/buy", authenticate, rateLimit("potionbuy", 60, 60 * 60 * 1000), async (req, res) => {
